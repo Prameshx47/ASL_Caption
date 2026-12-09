@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ASL Studio" />
+  <meta name="theme-color" content="#0b101b" />
+  <title>ASL Live Caption Studio v4.1 — Mobile &amp; iOS Safari</title>
+  <link rel="stylesheet" href="style.css" />
+
+  <!-- MediaPipe Holistic & TensorFlow.js / ONNX Runtime Web -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic/holistic.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.min.js" crossorigin="anonymous"></script>
+</head>
+<body>
+  <!-- HTTPS / Secure Context Warning Banner for iOS Safari -->
+  <div id="insecureBanner" class="insecure-banner hidden" role="alert">
+    <strong>HTTPS Required for iPhone Camera:</strong> You opened this page over an insecure connection (<code>file://</code> or <code>http://</code>). Host it on GitHub Pages or an <code>https://</code> tunnel for live camera access, or use the Demo Simulator below.
+  </div>
+
+  <!-- Top App Header -->
+  <header class="app-header">
+    <div class="brand-group">
+      <div class="brand-badge">ASL v4.1</div>
+      <div>
+        <h1>ASL Live Caption Studio</h1>
+        <p class="subtitle">Holistic Motion AI &bull; iOS Safari Ready &bull; 100% Local</p>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <button id="btnStartCam" class="btn btn-primary" type="button">
+        <span class="dot-live" id="camDot"></span>
+        <span id="camBtnLabel">Start Camera</span>
+      </button>
+      <button id="btnFlipCam" class="btn btn-secondary" type="button" title="Switch Front / Rear Camera">
+        Flip Cam (<span id="camFacingLabel">Front</span>)
+      </button>
+      <button id="btnConversationMode" class="btn btn-accent" type="button">
+        Conversation Mode
+      </button>
+    </div>
+  </header>
+
+  <!-- Interactive Demo / Simulator Bar (Works with or without camera) -->
+  <section class="demo-bar" aria-label="Interactive ASL Simulator">
+    <span class="demo-label">Simulator:</span>
+    <div class="demo-chips">
+      <button class="chip-sim" data-sim-type="sign" data-sim-val="HELLO" data-sim-conf="0.95">HELLO</button>
+      <button class="chip-sim" data-sim-type="sign" data-sim-val="THANK YOU" data-sim-conf="0.93">THANK YOU</button>
+      <button class="chip-sim" data-sim-type="sign" data-sim-val="WORK" data-sim-conf="0.92">WORK (2-Hand)</button>
+      <button class="chip-sim" data-sim-type="sign" data-sim-val="MORE" data-sim-conf="0.94">MORE (2-Hand)</button>
+      <button class="chip-sim" data-sim-type="nmm" data-sim-val="BROW_RAISE">Eyebrow Raise [?]</button>
+      <button class="chip-sim" data-sim-type="nmm" data-sim-val="HEAD_SHAKE">Headshake [NEG]</button>
+      <button class="chip-sim" data-sim-type="uncertain" data-sim-val="PLEASE" data-sim-alt="SORRY" data-sim-conf="0.74">Uncertain Sign (74%)</button>
+      <button class="chip-sim" data-sim-type="spell" data-sim-val="THSNK">Typo: THSNK</button>
+    </div>
+  </section>
+
+  <!-- Main Responsive Grid -->
+  <main class="studio-grid">
+    <!-- Left Column: Live Camera Stage & Transcript Output -->
+    <section class="left-column">
+      <!-- Camera Viewport -->
+      <div class="camera-card">
+        <div class="camera-stage" id="cameraStage">
+          <video id="webcam" class="mirrored" playsinline webkit-playsinline muted autoplay></video>
+          <canvas id="overlayCanvas" class="mirrored"></canvas>
+
+          <!-- Top HUD Strip -->
+          <div class="hud-top">
+            <div class="hud-pill" id="fsmPill">
+              <span class="fsm-indicator" id="fsmDot"></span>
+              <span>State: <strong id="fsmStateText">IDLE</strong></span>
+            </div>
+            <div class="hud-pill" id="zonePill">
+              Zone: <strong id="bodyZoneText">Neutral</strong>
+            </div>
+            <div class="hud-pill" id="qualityPill">
+              Quality: <strong id="qualityText">Standby</strong>
+            </div>
+          </div>
+
+          <!-- Non-Manual Markers (NMM) Bar -->
+          <div class="nmm-strip" id="nmmStrip">
+            <span class="nmm-badge" id="nmmBrowRaise">Eyebrows: Neutral</span>
+            <span class="nmm-badge" id="nmmHead">Head: Neutral</span>
+            <span class="nmm-badge" id="nmmHands">Hands: 0</span>
+          </div>
+
+          <!-- Placeholder when camera is off -->
+          <div class="camera-placeholder" id="cameraPlaceholder">
+            <div class="placeholder-icon">&#9995;</div>
+            <h2>Ready for Live ASL Tracking</h2>
+            <p>Tap <strong>Start Camera</strong> for Holistic face, pose, and dual-hand tracking, or test instantly with the <strong>Simulator</strong> bar above.</p>
+          </div>
+
+          <!-- Bottom Live Prediction HUD -->
+          <div class="hud-bottom">
+            <div class="live-prediction-box">
+              <div class="pred-main">
+                <span class="pred-label" id="liveSignLabel">&mdash;</span>
+                <span class="pred-source" id="liveSignSource">Waiting</span>
+              </div>
+              <div class="pred-metrics">
+                <span id="liveConfidenceText">Margin Conf: 0%</span>
+                <div class="hold-bar-bg">
+                  <div class="hold-bar-fill" id="holdProgressBar"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="hud-quick-controls">
+              <button id="btnHudFlip" class="btn-hud" type="button" title="Flip Camera">Flip</button>
+              <button id="btnComplexity" class="btn-hud" type="button" title="Toggle Holistic Detail">Lite Mode</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Recognition Mode & Disambiguation Bar -->
+        <div class="mode-toolbar">
+          <div class="segmented-control" role="group" aria-label="Recognition Mode">
+            <button class="seg-btn active" data-mode="AUTO">Auto (1H + 2H)</button>
+            <button class="seg-btn" data-mode="LETTERS">Letters (A-Z)</button>
+            <button class="seg-btn" data-mode="NUMBERS">Numbers (0-9)</button>
+          </div>
+          <div class="accuracy-badge" id="validatedAccuracyBadge" title="Measured from your Practice Test sessions">
+            Measured Accuracy: <strong>Untested</strong>
+          </div>
+        </div>
+      </div>
+
+      <!-- Uncertain Word Approval Queue & Non-Destructive Auto-Fix -->
+      <div class="queue-card" id="reviewQueueCard">
+        <div class="queue-header">
+          <span class="queue-title">Review Queue &amp; Smart Suggestions</span>
+          <button id="btnUndo" class="btn btn-xs btn-secondary" type="button" disabled>Undo Last</button>
+        </div>
+        <div id="queueChipsContainer" class="queue-chips">
+          <span class="muted-hint">Uncertain signs (&lt;85% margin confidence) and spelling fixes appear here for 1-tap approval.</span>
+        </div>
+      </div>
+
+      <!-- Dual ASL Gloss & Natural English Transcript Card -->
+      <div class="caption-card">
+        <div class="caption-block">
+          <div class="caption-label-row">
+            <label for="glossOutput">RAW ASL GLOSS + NON-MANUAL MARKERS</label>
+            <span class="pause-timer" id="pauseTimerText">Auto-space ready</span>
+          </div>
+          <div id="glossOutput" class="gloss-box" contenteditable="true" role="textbox" aria-label="Raw ASL Gloss"></div>
+        </div>
+
+        <div class="caption-block">
+          <div class="caption-label-row">
+            <label for="englishOutput">PROPOSED NATURAL ENGLISH (EDITABLE)</label>
+            <button id="btnRefreshEnglish" class="btn btn-xs btn-secondary" type="button">Re-translate Gloss</button>
+          </div>
+          <textarea id="englishOutput" class="english-box" rows="3" placeholder="Your translated English sentences appear here..."></textarea>
+        </div>
+
+        <div class="caption-actions">
+          <button id="btnCopyEnglish" class="btn btn-success" type="button">Copy English</button>
+          <button id="btnSpeakEnglish" class="btn btn-primary" type="button">Speak Aloud</button>
+          <button id="btnAddSpace" class="btn btn-secondary" type="button">Space</button>
+          <button id="btnAddPeriod" class="btn btn-secondary" type="button">Period (.)</button>
+          <button id="btnBackspace" class="btn btn-secondary" type="button">Delete Word</button>
+          <button id="btnClearAll" class="btn btn-danger" type="button">Clear</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Multi-Take Trainer, Practice Confusion Matrix, & AI Model Settings -->
+    <aside class="right-column">
+      <nav class="tab-nav" role="tablist">
+        <button class="tab-btn active" data-tab="tabTrainer" role="tab" aria-selected="true">1. Motion Trainer</button>
+        <button class="tab-btn" data-tab="tabPractice" role="tab" aria-selected="false">2. Practice Test</button>
+        <button class="tab-btn" data-tab="tabModels" role="tab" aria-selected="false">3. AI &amp; ONNX</button>
+      </nav>
+
+      <!-- TAB 1: Multi-Take Temporal Motion Sequence Trainer -->
+      <div id="tabTrainer" class="tab-panel active">
+        <div class="panel-section">
+          <h3>Record Custom Motion Sign (24-Frame Clip)</h3>
+          <p class="panel-desc">Record <strong>3+ takes</strong> per sign at slightly different speeds and angles so DTW and the neural classifier learn natural movement.</p>
+
+          <div class="form-row">
+            <input type="text" id="customSignInput" class="text-input" placeholder="Sign label (e.g., COFFEE, MEETING, HELP)" maxlength="32" />
+            <button id="btnRecordTake" class="btn btn-primary" type="button">Record 1.6s Take</button>
+          </div>
+
+          <div class="record-status-box" id="recordStatusBox">
+            <div class="record-progress-header">
+              <span id="recordStatusText">Ready to record 24-frame holistic sequence</span>
+              <span id="recordFrameCount">0 / 24</span>
+            </div>
+            <div class="hold-bar-bg">
+              <div class="hold-bar-fill record-fill" id="recordProgressBar"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-header-row">
+            <h3>Saved Personal Sign Library (<span id="savedSignCount">0</span>)</h3>
+            <div class="mini-btn-group">
+              <button id="btnExportJson" class="btn btn-xs btn-secondary" type="button">Export JSON</button>
+              <label class="btn btn-xs btn-secondary file-label">
+                Import JSON
+                <input type="file" id="importJsonInput" accept=".json,application/json" hidden />
+              </label>
+            </div>
+          </div>
+          <div id="savedSignsList" class="saved-signs-list">
+            <p class="muted-hint">No custom motion takes recorded yet. Record your first sign above.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: Blind Practice Test & Confusion Matrix -->
+      <div id="tabPractice" class="tab-panel">
+        <div class="panel-section">
+          <h3>Blind Accuracy &amp; Confusion Matrix Test</h3>
+          <p class="panel-desc">Test your signs in random order without hints to measure real accuracy and see which signs get confused.</p>
+
+          <div class="practice-card">
+            <div class="practice-prompt-label">SIGN THIS TARGET:</div>
+            <div class="practice-target" id="practiceTargetWord">Press Start Drill</div>
+            <div class="practice-feedback" id="practiceFeedback">Includes built-in ASL signs and any custom signs you recorded.</div>
+
+            <div class="practice-controls">
+              <button id="btnStartPractice" class="btn btn-primary" type="button">Start Drill</button>
+              <button id="btnSimPracticeHit" class="btn btn-success" type="button" disabled>Simulate Match</button>
+              <button id="btnSkipPractice" class="btn btn-secondary" type="button" disabled>Mark Missed / Next</button>
+            </div>
+          </div>
+
+          <div class="stats-summary-grid">
+            <div class="stat-box">
+              <span class="stat-val" id="statPassed">0</span>
+              <span class="stat-lbl">Passed</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-val" id="statTotal">0</span>
+              <span class="stat-lbl">Attempts</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-val" id="statRate">&mdash;</span>
+              <span class="stat-lbl">Pass Rate</span>
+            </div>
+          </div>
+
+          <div class="confusion-section">
+            <h4>Confusion Matrix Log</h4>
+            <div id="confusionMatrixContainer" class="confusion-matrix">
+              <p class="muted-hint">Complete at least one practice prompt to generate your confusion matrix.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: TensorFlow.js Trainer, ONNX Loader & Engine Tuning -->
+      <div id="tabModels" class="tab-panel">
+        <div class="panel-section">
+          <h3>1. On-Device TensorFlow.js 1D-CNN</h3>
+          <p class="panel-desc">Trains a temporal convolutional neural network directly in your browser on your recorded multi-take clips (requires &ge;2 distinct signs).</p>
+          <div class="model-action-row">
+            <button id="btnTrainTfjs" class="btn btn-primary" type="button">Train TF.js Neural Model</button>
+            <span class="badge-status" id="tfjsModelStatus">Not Trained</span>
+          </div>
+          <div class="log-box" id="tfjsTrainLog">Waiting for multi-take training data...</div>
+        </div>
+
+        <div class="panel-section">
+          <h3>2. External ONNX Runtime Model (.onnx)</h3>
+          <p class="panel-desc">Load a PyTorch/ONNX sequence model exported with input tensor <code>[1, 24, 64]</code> (<code>float32</code>) and optional <code>labels.json</code>.</p>
+          <div class="onnx-upload-grid">
+            <label class="btn btn-secondary file-label">
+              Load .ONNX Weights
+              <input type="file" id="onnxFileInput" accept=".onnx" hidden />
+            </label>
+            <label class="btn btn-secondary file-label">
+              Load Labels (.json)
+              <input type="file" id="onnxLabelsInput" accept=".json" hidden />
+            </label>
+          </div>
+          <div class="badge-status mt-8" id="onnxModelStatus">No external .onnx model loaded</div>
+        </div>
+
+        <div class="panel-section">
+          <h3>3. Engine Thresholds &amp; Dictionary</h3>
+          <label class="slider-row">
+            <span>Confidence Gate: <strong id="confGateVal">85%</strong></span>
+            <input type="range" id="confGateSlider" min="65" max="96" value="85" />
+          </label>
+          <label class="slider-row">
+            <span>Hold Dwell Time: <strong id="dwellVal">0.75s</strong></span>
+            <input type="range" id="dwellSlider" min="35" max="150" value="75" />
+          </label>
+          <div class="form-row mt-8">
+            <input type="text" id="customDictInput" class="text-input" placeholder="Add name/slang to dictionary..." />
+            <button id="btnAddDictWord" class="btn btn-secondary" type="button">Add Word</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Full-Screen Two-Way Conversation Mode Modal -->
+  <div id="conversationModal" class="conv-modal hidden" role="dialog" aria-modal="true" aria-label="Two-Way Conversation Mode">
+    <div class="conv-header">
+      <div>
+        <h2>Two-Way Conversation Mode</h2>
+        <p>Large display for your conversation partner + voice/text reply</p>
+      </div>
+      <button id="btnCloseConv" class="btn btn-secondary" type="button">Exit Full Screen</button>
+    </div>
+
+    <div class="conv-body">
+      <!-- Signer Output Panel -->
+      <div class="conv-pane signer-pane">
+        <div class="conv-pane-header">
+          <span>SIGNER (ASL &rarr; ENGLISH)</span>
+          <div class="conv-pane-btns">
+            <button id="btnConvUndo" class="btn btn-xs btn-secondary" type="button">Undo</button>
+            <button id="btnConvSpeak" class="btn btn-primary" type="button">Speak Out Loud</button>
+            <button id="btnConvClear" class="btn btn-danger" type="button">Clear</button>
+          </div>
+        </div>
+        <div id="convBigCaption" class="conv-big-text" contenteditable="true" aria-label="Large Conversation Caption"></div>
+        <div class="conv-gloss-sub">ASL Gloss: <span id="convGlossSub">&mdash;</span></div>
+      </div>
+
+      <!-- Hearing Partner Reply Panel -->
+      <div class="conv-pane partner-pane">
+        <div class="conv-pane-header">
+          <span>HEARING PARTNER REPLY (VOICE OR TYPE)</span>
+          <button id="btnPartnerMic" class="btn btn-accent" type="button">Start Mic Reply</button>
+        </div>
+        <textarea id="partnerReplyBox" class="partner-textarea" placeholder="Tap 'Start Mic Reply' for your partner to speak, or type a reply here..."></textarea>
+        <div class="quick-replies">
+          <button class="chip-reply" data-reply="Yes, I understand.">Yes, I understand.</button>
+          <button class="chip-reply" data-reply="Can you please repeat that?">Can you repeat that?</button>
+          <button class="chip-reply" data-reply="One moment please.">One moment please.</button>
+          <button class="chip-reply" data-reply="Thank you!">Thank you!</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="script.js"></script>
+</body>
+</html>
