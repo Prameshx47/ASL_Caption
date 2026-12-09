@@ -1,0 +1,1811 @@
+/* ==========================================================================
+   ASL Live Caption Studio v4.1 — Mobile & iOS Safari Engine
+   - MediaPipe Holistic (Face, Upper-Body Pose, & Dual Hands)
+   - 24-Frame x 64-Float Temporal Motion Sequences (DTW + TF.js 1D-CNN + ONNX)
+   - Release-Locked Finite State Machine (IDLE -> DETECTING -> COMMITTED -> WAIT_FOR_RELEASE)
+   - Parallel 1-Hand & 2-Hand Auto Mode + Non-Manual Markers ([?], [NEG])
+   - Blind Practice Test & Confusion Matrix + Full-Screen Conversation Mode
+   ========================================================================== */
+
+(() => {
+  "use strict";
+
+  const SEQ_LEN = 24;
+  const FEAT_DIM = 64;
+  const DB_NAME = "ASLCaptionStudioV4";
+  const DB_STORE = "motionSigns";
+
+  // Application State
+  const state = {
+    camRunning: false,
+    facingMode: "user", // "user" (front) | "environment" (rear)
+    stream: null,
+    holistic: null,
+    rafId: null,
+    isProcessingFrame: false,
+    liteMode: window.innerWidth < 900,
+    recognitionMode: "AUTO", // "AUTO" | "LETTERS" | "NUMBERS"
+    confGate: 0.85,
+    dwellMs: 750,
+
+    // Finite State Machine (prevents repeated firing of held signs)
+    fsmState: "IDLE", // "IDLE" | "DETECTING" | "COMMITTED" | "WAIT_FOR_RELEASE"
+    candidateLabel: null,
+    candidateStartTime: 0,
+    lockedLabel: null,
+    lastHandSeenTime: 0,
+    autoSpaceInserted: true,
+    autoPeriodInserted: true,
+
+    // Rolling 24-frame Holistic buffer
+    frameBuffer: [],
+    wristTrail: [],
+
+    // Non-Manual Markers
+    nmm: {
+      browRaise: false,
+      browFurrow: false,
+      headShake: false,
+      headNod: false,
+      noseXHistory: [],
+      noseYHistory: []
+    },
+
+    // Transcript & Undo History
+    glossTokens: [],
+    undoStack: [],
+    reviewQueue: [],
+    customDictionary: new Set(["ASL", "GITHUB", "SAFARI", "IPHONE", "RIT"]),
+    lastCommittedType: null, // "LETTER" | "NUMBER" | "SIGN"
+
+    // Custom Multi-Take Library & Models
+    customSigns: {}, // { LABEL: { label, takes: [Float32Array(24*64)...], updatedAt } }
+    isRecordingTake: false,
+    recordLabel: "",
+    recordedFrames: [],
+    tfModel: null,
+    tfLabels: [],
+    onnxSession: null,
+    onnxLabels: [],
+
+    // Practice Test & Confusion Matrix
+    practiceActive: false,
+    practiceTarget: null,
+    practiceStats: {
+      passed: 0,
+      total: 0,
+      matrix: {} // { "TARGET -> PREDICTED": count }
+    }
+  };
+
+  // Embedded English Dictionary for Fingerspelling Auto-Fix
+  const BASE_DICTIONARY = [
+    "HELLO", "THANK", "THANKS", "YOU", "PLEASE", "SORRY", "HELP", "WORK", "MORE",
+    "YES", "NO", "GOOD", "MORNING", "AFTERNOON", "NIGHT", "FRIEND", "MEET",
+    "DIFFERENT", "WITH", "DONE", "FINISHED", "WATER", "FOOD", "EAT", "DRINK",
+    "COFFEE", "TEA", "HOME", "SCHOOL", "CLASS", "TEACHER", "STUDENT", "INTERPRETER",
+    "DOCTOR", "HOSPITAL", "EMERGENCY", "NAME", "WHAT", "WHERE", "WHEN", "WHY",
+    "WHO", "HOW", "TODAY", "TOMORROW", "YESTERDAY", "NOW", "LATER", "TIME",
+    "LOVE", "FAMILY", "MOTHER", "FATHER", "SISTER", "BROTHER", "UNDERSTAND",
+    "REPEAT", "SLOW", "AGAIN", "WAIT", "STOP", "GO", "COME", "WANT", "NEED",
+    "LIKE", "HAVE", "KNOW", "THINK", "LEARN", "SIGN", "LANGUAGE", "ENGLISH"
+  ];
+
+  // DOM References
+  const el = {
+    insecureBanner: document.getElementById("insecureBanner"),
+    btnStartCam: document.getElementById("btnStartCam"),
+    camDot: document.getElementById("camDot"),
+    camBtnLabel: document.getElementById("camBtnLabel"),
+    btnFlipCam: document.getElementById("btnFlipCam"),
+    btnHudFlip: document.getElementById("btnHudFlip"),
+    camFacingLabel: document.getElementById("camFacingLabel"),
+    btnComplexity: document.getElementById("btnComplexity"),
+    webcam: document.getElementById("webcam"),
+    overlayCanvas: document.getElementById("overlayCanvas"),
+    cameraPlaceholder: document.getElementById("cameraPlaceholder"),
+    fsmDot: document.getElementById("fsmDot"),
+    fsmStateText: document.getElementById("fsmStateText"),
+    bodyZoneText: document.getElementById("bodyZoneText"),
+    qualityText: document.getElementById("qualityText"),
+    nmmBrowRaise: document.getElementById("nmmBrowRaise"),
+    nmmHead: document.getElementById("nmmHead"),
+    nmmHands: document.getElementById("nmmHands"),
+    liveSignLabel: document.getElementById("liveSignLabel"),
+    liveSignSource: document.getElementById("liveSignSource"),
+    liveConfidenceText: document.getElementById("liveConfidenceText"),
+    holdProgressBar: document.getElementById("holdProgressBar"),
+    validatedAccuracyBadge: document.getElementById("validatedAccuracyBadge"),
+    queueChipsContainer: document.getElementById("queueChipsContainer"),
+    btnUndo: document.getElementById("btnUndo"),
+    pauseTimerText: document.getElementById("pauseTimerText"),
+    glossOutput: document.getElementById("glossOutput"),
+    englishOutput: document.getElementById("englishOutput"),
+    btnRefreshEnglish: document.getElementById("btnRefreshEnglish"),
+    btnCopyEnglish: document.getElementById("btnCopyEnglish"),
+    btnSpeakEnglish: document.getElementById("btnSpeakEnglish"),
+    btnAddSpace: document.getElementById("btnAddSpace"),
+    btnAddPeriod: document.getElementById("btnAddPeriod"),
+    btnBackspace: document.getElementById("btnBackspace"),
+    btnClearAll: document.getElementById("btnClearAll"),
+    customSignInput: document.getElementById("customSignInput"),
+    btnRecordTake: document.getElementById("btnRecordTake"),
+    recordStatusText: document.getElementById("recordStatusText"),
+    recordFrameCount: document.getElementById("recordFrameCount"),
+    recordProgressBar: document.getElementById("recordProgressBar"),
+    savedSignCount: document.getElementById("savedSignCount"),
+    savedSignsList: document.getElementById("savedSignsList"),
+    btnExportJson: document.getElementById("btnExportJson"),
+    importJsonInput: document.getElementById("importJsonInput"),
+    practiceTargetWord: document.getElementById("practiceTargetWord"),
+    practiceFeedback: document.getElementById("practiceFeedback"),
+    btnStartPractice: document.getElementById("btnStartPractice"),
+    btnSimPracticeHit: document.getElementById("btnSimPracticeHit"),
+    btnSkipPractice: document.getElementById("btnSkipPractice"),
+    statPassed: document.getElementById("statPassed"),
+    statTotal: document.getElementById("statTotal"),
+    statRate: document.getElementById("statRate"),
+    confusionMatrixContainer: document.getElementById("confusionMatrixContainer"),
+    btnTrainTfjs: document.getElementById("btnTrainTfjs"),
+    tfjsModelStatus: document.getElementById("tfjsModelStatus"),
+    tfjsTrainLog: document.getElementById("tfjsTrainLog"),
+    onnxFileInput: document.getElementById("onnxFileInput"),
+    onnxLabelsInput: document.getElementById("onnxLabelsInput"),
+    onnxModelStatus: document.getElementById("onnxModelStatus"),
+    confGateVal: document.getElementById("confGateVal"),
+    confGateSlider: document.getElementById("confGateSlider"),
+    dwellVal: document.getElementById("dwellVal"),
+    dwellSlider: document.getElementById("dwellSlider"),
+    customDictInput: document.getElementById("customDictInput"),
+    btnAddDictWord: document.getElementById("btnAddDictWord"),
+    btnConversationMode: document.getElementById("btnConversationMode"),
+    conversationModal: document.getElementById("conversationModal"),
+    btnCloseConv: document.getElementById("btnCloseConv"),
+    btnConvUndo: document.getElementById("btnConvUndo"),
+    btnConvSpeak: document.getElementById("btnConvSpeak"),
+    btnConvClear: document.getElementById("btnConvClear"),
+    convBigCaption: document.getElementById("convBigCaption"),
+    convGlossSub: document.getElementById("convGlossSub"),
+    btnPartnerMic: document.getElementById("btnPartnerMic"),
+    partnerReplyBox: document.getElementById("partnerReplyBox"),
+    toast: document.getElementById("toast")
+  };
+
+  function showToast(msg) {
+    el.toast.textContent = msg;
+    el.toast.classList.add("show");
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => el.toast.classList.remove("show"), 2600);
+  }
+
+  // ==========================================================================
+  // 1. IndexedDB Persistence for Multi-Take Motion Sequences
+  // ==========================================================================
+  function openDB() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(DB_STORE)) {
+          db.createObjectStore(DB_STORE, { keyPath: "label" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function loadCustomSignsFromDB() {
+    try {
+      const db = await openDB();
+      const tx = db.transaction(DB_STORE, "readonly");
+      const store = tx.objectStore(DB_STORE);
+      const all = await new Promise((res, rej) => {
+        const r = store.getAll();
+        r.onsuccess = () => res(r.result || []);
+        r.onerror = () => rej(r.error);
+      });
+      state.customSigns = {};
+      for (const item of all) {
+        state.customSigns[item.label] = item;
+      }
+      renderSavedSignsList();
+    } catch (err) {
+      console.warn("IndexedDB load fallback:", err);
+    }
+  }
+
+  async function saveSignToDB(signObj) {
+    state.customSigns[signObj.label] = signObj;
+    renderSavedSignsList();
+    try {
+      const db = await openDB();
+      const tx = db.transaction(DB_STORE, "readwrite");
+      tx.objectStore(DB_STORE).put(signObj);
+    } catch (err) {
+      console.warn("IndexedDB write warning:", err);
+    }
+  }
+
+  async function deleteSignFromDB(label) {
+    delete state.customSigns[label];
+    renderSavedSignsList();
+    try {
+      const db = await openDB();
+      const tx = db.transaction(DB_STORE, "readwrite");
+      tx.objectStore(DB_STORE).delete(label);
+    } catch (err) {
+      console.warn("IndexedDB delete warning:", err);
+    }
+  }
+
+  function renderSavedSignsList() {
+    const keys = Object.keys(state.customSigns).sort();
+    el.savedSignCount.textContent = String(keys.length);
+    if (!keys.length) {
+      el.savedSignsList.innerHTML = `<p class="muted-hint">No custom motion takes recorded yet. Record your first sign above.</p>`;
+      return;
+    }
+    el.savedSignsList.innerHTML = keys.map((label) => {
+      const item = state.customSigns[label];
+      const count = item.takes.length;
+      const qualityNote = count >= 3 ? "Ready for DTW + TF.js" : `Record ${3 - count} more take(s)`;
+      return `
+        <div class="saved-sign-item">
+          <div class="saved-sign-meta">
+            <strong>${escapeHtml(label)}</strong>
+            <span>${count} motion take(s) &bull; ${qualityNote}</span>
+          </div>
+          <button class="btn btn-xs btn-danger" data-del-sign="${escapeHtml(label)}" type="button">Delete</button>
+        </div>
+      `;
+    }).join("");
+
+    el.savedSignsList.querySelectorAll("[data-del-sign]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const lbl = btn.getAttribute("data-del-sign");
+        deleteSignFromDB(lbl);
+        showToast(`Deleted custom sign "${lbl}"`);
+      });
+    });
+  }
+
+  // ==========================================================================
+  // 2. iOS Safari Camera & MediaPipe Holistic Controller
+  // ==========================================================================
+  function stopActiveStream() {
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+    if (state.stream) {
+      state.stream.getTracks().forEach((track) => {
+        try { track.stop(); } catch (_) {}
+      });
+      state.stream = null;
+    }
+    el.webcam.srcObject = null;
+    state.isProcessingFrame = false;
+  }
+
+  function applyMirroring() {
+    const shouldMirror = state.facingMode === "user";
+    el.webcam.classList.toggle("mirrored", shouldMirror);
+    el.overlayCanvas.classList.toggle("mirrored", shouldMirror);
+    el.camFacingLabel.textContent = shouldMirror ? "Front" : "Rear";
+  }
+
+  async function initHolisticIfNeeded() {
+    if (state.holistic) return;
+    if (typeof Holistic === "undefined") {
+      throw new Error("MediaPipe Holistic script failed to load. Check internet connection.");
+    }
+    state.holistic = new Holistic({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${file}`
+    });
+    state.holistic.setOptions({
+      modelComplexity: state.liteMode ? 0 : 1,
+      smoothLandmarks: true,
+      enableSegmentation: false,
+      refineFaceLandmarks: false,
+      minDetectionConfidence: 0.55,
+      minTrackingConfidence: 0.55
+    });
+    state.holistic.onResults(onHolisticResults);
+  }
+
+  async function startCamera() {
+    if (!window.isSecureContext) {
+      el.insecureBanner.classList.remove("hidden");
+      showToast("HTTPS required on iPhone Safari for camera access.");
+      return;
+    }
+
+    try {
+      stopActiveStream();
+      await initHolisticIfNeeded();
+
+      // Explicit iOS Safari attributes
+      el.webcam.setAttribute("playsinline", "");
+      el.webcam.setAttribute("webkit-playsinline", "");
+      el.webcam.muted = true;
+      el.webcam.autoplay = true;
+
+      const constraints = {
+        audio: false,
+        video: {
+          facingMode: { ideal: state.facingMode },
+          width: { ideal: 640 },
+          height: { ideal: 480 }
+        }
+      };
+
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      state.stream = stream;
+      el.webcam.srcObject = stream;
+      await el.webcam.play();
+
+      applyMirroring();
+      state.camRunning = true;
+      el.camDot.classList.add("active");
+      el.camBtnLabel.textContent = "Stop Camera";
+      el.cameraPlaceholder.classList.add("hidden");
+      el.qualityText.textContent = "Tracking Active";
+
+      const processLoop = async () => {
+        if (!state.camRunning) return;
+        if (!state.isProcessingFrame && el.webcam.readyState >= 2) {
+          state.isProcessingFrame = true;
+          try {
+            await state.holistic.send({ image: el.webcam });
+          } catch (e) {
+            console.warn("Holistic frame skip:", e);
+          } finally {
+            state.isProcessingFrame = false;
+          }
+        }
+        state.rafId = requestAnimationFrame(processLoop);
+      };
+      state.rafId = requestAnimationFrame(processLoop);
+      showToast(`Camera started (${state.facingMode === "user" ? "Front" : "Rear"})`);
+    } catch (err) {
+      console.error("Camera error:", err);
+      showToast("Camera permission denied or unavailable. Use Simulator bar to test.");
+      state.camRunning = false;
+      el.camDot.classList.remove("active");
+      el.camBtnLabel.textContent = "Start Camera";
+    }
+  }
+
+  function stopCamera() {
+    state.camRunning = false;
+    stopActiveStream();
+    el.camDot.classList.remove("active");
+    el.camBtnLabel.textContent = "Start Camera";
+    el.cameraPlaceholder.classList.remove("hidden");
+    el.qualityText.textContent = "Standby";
+    setFsmState("IDLE");
+  }
+
+  async function flipCamera() {
+    state.facingMode = state.facingMode === "user" ? "environment" : "user";
+    applyMirroring();
+    if (state.camRunning) {
+      await startCamera();
+    } else {
+      showToast(`Switched to ${state.facingMode === "user" ? "Front" : "Rear"} camera`);
+    }
+  }
+
+  function toggleComplexity() {
+    state.liteMode = !state.liteMode;
+    el.btnComplexity.textContent = state.liteMode ? "Lite Mode" : "High Detail";
+    if (state.holistic) {
+      state.holistic.setOptions({ modelComplexity: state.liteMode ? 0 : 1 });
+    }
+    showToast(state.liteMode ? "Switched to Mobile Lite Mode" : "Switched to High Detail Mode");
+  }
+
+  // ==========================================================================
+  // 3. 64-Float Holistic Feature Extractor & Non-Manual Markers
+  // ==========================================================================
+  function dist3(a, b) {
+    if (!a || !b) return 0;
+    const dx = a.x - b.x;
+    const dy = a.y - b.y;
+    const dz = (a.z || 0) - (b.z || 0);
+    return Math.hypot(dx, dy, dz);
+  }
+
+  function extractHolisticFeatureVector(results) {
+    const feat = new Float32Array(FEAT_DIM);
+    const pose = results.poseLandmarks;
+    const face = results.faceLandmarks;
+    const rightHand = results.rightHandLandmarks;
+    const leftHand = results.leftHandLandmarks;
+
+    // Shoulder normalization
+    let shoulderCenter = { x: 0.5, y: 0.65, z: 0 };
+    let shoulderWidth = 0.25;
+    if (pose && pose[11] && pose[12]) {
+      shoulderCenter = {
+        x: (pose[11].x + pose[12].x) * 0.5,
+        y: (pose[11].y + pose[12].y) * 0.5,
+        z: ((pose[11].z || 0) + (pose[12].z || 0)) * 0.5
+      };
+      shoulderWidth = Math.max(0.08, dist3(pose[11], pose[12]));
+    }
+
+    // Dominant & Secondary hands (prioritize right if present, else left)
+    const domHand = rightHand || leftHand;
+    const secHand = rightHand && leftHand ? leftHand : null;
+
+    // [0..23]: Dominant hand normalized fingertip + MCP relative positions (8 key landmarks x 3)
+    const keyIdx = [0, 4, 5, 8, 9, 12, 16, 20];
+    if (domHand) {
+      const wrist = domHand[0];
+      const palmScale = Math.max(0.04, dist3(wrist, domHand[9]));
+      keyIdx.forEach((idx, i) => {
+        const lm = domHand[idx];
+        feat[i * 3] = (lm.x - wrist.x) / palmScale;
+        feat[i * 3 + 1] = (lm.y - wrist.y) / palmScale;
+        feat[i * 3 + 2] = ((lm.z || 0) - (wrist.z || 0)) / palmScale;
+      });
+    }
+
+    // [24..47]: Secondary hand normalized positions (8 key landmarks x 3)
+    if (secHand) {
+      const wrist = secHand[0];
+      const palmScale = Math.max(0.04, dist3(wrist, secHand[9]));
+      keyIdx.forEach((idx, i) => {
+        const lm = secHand[idx];
+        feat[24 + i * 3] = (lm.x - wrist.x) / palmScale;
+        feat[24 + i * 3 + 1] = (lm.y - wrist.y) / palmScale;
+        feat[24 + i * 3 + 2] = ((lm.z || 0) - (wrist.z || 0)) / palmScale;
+      });
+    }
+
+    // [48..55]: Body-relative wrist positions & inter-hand proximity
+    if (domHand) {
+      feat[48] = (domHand[0].x - shoulderCenter.x) / shoulderWidth;
+      feat[49] = (domHand[0].y - shoulderCenter.y) / shoulderWidth;
+      feat[50] = ((domHand[0].z || 0) - shoulderCenter.z) / shoulderWidth;
+    }
+    if (secHand) {
+      feat[51] = (secHand[0].x - shoulderCenter.x) / shoulderWidth;
+      feat[52] = (secHand[0].y - shoulderCenter.y) / shoulderWidth;
+      feat[53] = ((secHand[0].z || 0) - shoulderCenter.z) / shoulderWidth;
+    }
+    if (domHand && secHand) {
+      feat[54] = dist3(domHand[0], secHand[0]) / shoulderWidth;
+      feat[55] = dist3(domHand[8], secHand[8]) / shoulderWidth;
+    } else {
+      feat[54] = 2.0;
+      feat[55] = 2.0;
+    }
+
+    // [56..63]: Non-Manual Markers (Eyebrow elevation, headshake/nod velocity, hand count)
+    let bodyZone = "Neutral";
+    if (face && face[10] && face[152] && face[1]) {
+      const faceHeight = Math.max(0.05, dist3(face[10], face[152]));
+      const browDist = (face[159] && face[105]) ? Math.abs(face[159].y - face[105].y) / faceHeight : 0.14;
+      state.nmm.browRaise = browDist > 0.175;
+      state.nmm.browFurrow = browDist < 0.105;
+
+      // Track nose tip (landmark 1) for headshake [NEG] and nod
+      const noseX = face[1].x / faceHeight;
+      const noseY = face[1].y / faceHeight;
+      state.nmm.noseXHistory.push(noseX);
+      state.nmm.noseYHistory.push(noseY);
+      if (state.nmm.noseXHistory.length > 18) state.nmm.noseXHistory.shift();
+      if (state.nmm.noseYHistory.length > 18) state.nmm.noseYHistory.shift();
+
+      state.nmm.headShake = detectOscillation(state.nmm.noseXHistory, 0.045);
+      state.nmm.headNod = detectOscillation(state.nmm.noseYHistory, 0.045);
+
+      feat[56] = state.nmm.browRaise ? 1 : 0;
+      feat[57] = state.nmm.browFurrow ? 1 : 0;
+      feat[58] = state.nmm.headShake ? 1 : 0;
+      feat[59] = state.nmm.headNod ? 1 : 0;
+
+      // Determine signing body zone relative to face/chin/chest
+      if (domHand) {
+        const hy = domHand[8].y;
+        if (hy < face[1].y) bodyZone = "Forehead";
+        else if (hy < face[152].y + faceHeight * 0.25) bodyZone = "Chin";
+        else if (hy < shoulderCenter.y + shoulderWidth * 0.4) bodyZone = "Chest";
+      }
+    }
+
+    const handCount = (rightHand ? 1 : 0) + (leftHand ? 1 : 0);
+    feat[60] = handCount / 2;
+    feat[61] = bodyZone === "Forehead" ? 1 : 0;
+    feat[62] = bodyZone === "Chin" ? 1 : 0;
+    feat[63] = bodyZone === "Chest" ? 1 : 0;
+
+    return { feat, domHand, secHand, handCount, bodyZone };
+  }
+
+  function detectOscillation(arr, threshold) {
+    if (arr.length < 10) return false;
+    let turns = 0;
+    let prevDir = 0;
+    const minVal = Math.min(...arr);
+    const maxVal = Math.max(...arr);
+    if (maxVal - minVal < threshold) return false;
+    for (let i = 1; i < arr.length; i++) {
+      const diff = arr[i] - arr[i - 1];
+      if (Math.abs(diff) < 0.004) continue;
+      const dir = diff > 0 ? 1 : -1;
+      if (prevDir !== 0 && dir !== prevDir) turns++;
+      prevDir = dir;
+    }
+    return turns >= 2;
+  }
+
+  // ==========================================================================
+  // 4. Parallel 1-Hand & 2-Hand Classifier + DTW + TF.js + ONNX
+  // ==========================================================================
+  function fingerExtended(hand, tipIdx, pipIdx, mcpIdx) {
+    const wrist = hand[0];
+    return dist3(hand[tipIdx], wrist) > dist3(hand[pipIdx], wrist) * 1.12 &&
+           dist3(hand[tipIdx], wrist) > dist3(hand[mcpIdx], wrist) * 1.25;
+  }
+
+  function classifyHeuristicASL(domHand, secHand, bodyZone) {
+    const candidates = [];
+    if (!domHand) return candidates;
+
+    const wrist = domHand[0];
+    const palmScale = Math.max(0.04, dist3(wrist, domHand[9]));
+    const thumbOut = dist3(domHand[4], domHand[5]) / palmScale > 0.65;
+    const indexUp = fingerExtended(domHand, 8, 6, 5);
+    const middleUp = fingerExtended(domHand, 12, 10, 9);
+    const ringUp = fingerExtended(domHand, 16, 14, 13);
+    const pinkyUp = fingerExtended(domHand, 20, 18, 17);
+    const pinchThumbIndex = dist3(domHand[4], domHand[8]) / palmScale < 0.34;
+    const indexMiddleSpread = dist3(domHand[8], domHand[12]) / palmScale;
+
+    // 1. Two-Hand Relational Signs (run in parallel with 1-hand signs)
+    if (secHand) {
+      const handsDist = dist3(domHand[0], secHand[0]) / palmScale;
+      const tipsDist = dist3(domHand[8], secHand[8]) / palmScale;
+      if (tipsDist < 0.55 && !indexUp && !middleUp) {
+        candidates.push({ label: "MORE", score: 0.93, type: "SIGN", source: "2-Hand Holistic" });
+      }
+      if (handsDist < 1.15 && !indexUp && !middleUp && !ringUp && !pinkyUp) {
+        candidates.push({ label: "WORK", score: 0.91, type: "SIGN", source: "2-Hand Holistic" });
+      }
+      if (handsDist < 1.1 && indexUp && middleUp && ringUp && pinkyUp) {
+        candidates.push({ label: "HELP", score: 0.90, type: "SIGN", source: "2-Hand Holistic" });
+      }
+      if (indexUp && !middleUp && !ringUp && !pinkyUp && tipsDist < 0.45) {
+        candidates.push({ label: "MEET", score: 0.90, type: "SIGN", source: "2-Hand Holistic" });
+      }
+    }
+
+    // 2. Body-Anchored & Dynamic Single-Hand Signs
+    if (indexUp && middleUp && ringUp && pinkyUp) {
+      if (bodyZone === "Chin") {
+        candidates.push({ label: "THANK YOU", score: 0.92, type: "SIGN", source: "Chin + Open Hand" });
+      } else if (bodyZone === "Forehead") {
+        candidates.push({ label: "HELLO", score: 0.91, type: "SIGN", source: "Forehead Salute" });
+      } else if (bodyZone === "Chest") {
+        candidates.push({ label: "PLEASE", score: 0.89, type: "SIGN", source: "Chest Zone" });
+      } else {
+        candidates.push({ label: "5", score: 0.90, type: "NUMBER", source: "Holistic Rules" });
+        candidates.push({ label: "B", score: 0.84, type: "LETTER", source: "Holistic Rules" });
+      }
+    }
+
+    // I LOVE YOU (Thumb + Index + Pinky)
+    if (thumbOut && indexUp && !middleUp && !ringUp && pinkyUp) {
+      candidates.push({ label: "I LOVE YOU", score: 0.95, type: "SIGN", source: "Holistic Rules" });
+    }
+
+    // Y vs 6
+    if (thumbOut && !indexUp && !middleUp && !ringUp && pinkyUp) {
+      candidates.push({ label: "Y", score: 0.91, type: "LETTER", source: "Holistic Rules" });
+    }
+
+    // L
+    if (thumbOut && indexUp && !middleUp && !ringUp && !pinkyUp) {
+      candidates.push({ label: "L", score: 0.92, type: "LETTER", source: "Holistic Rules" });
+    }
+
+    // 1 vs D vs Z (trajectory check on pinky/index)
+    if (!thumbOut && indexUp && !middleUp && !ringUp && !pinkyUp) {
+      const zMotion = detectZTrajectory(state.wristTrail);
+      if (zMotion) {
+        candidates.push({ label: "Z", score: 0.92, type: "LETTER", source: "Motion Trajectory" });
+      } else {
+        candidates.push({ label: "D", score: 0.89, type: "LETTER", source: "Holistic Rules" });
+        candidates.push({ label: "1", score: 0.88, type: "NUMBER", source: "Holistic Rules" });
+      }
+    }
+
+    // V vs 2 vs U vs R
+    if (!thumbOut && indexUp && middleUp && !ringUp && !pinkyUp) {
+      if (indexMiddleSpread > 0.36) {
+        candidates.push({ label: "V", score: 0.90, type: "LETTER", source: "Holistic Rules" });
+        candidates.push({ label: "2", score: 0.89, type: "NUMBER", source: "Holistic Rules" });
+      } else {
+        candidates.push({ label: "U", score: 0.89, type: "LETTER", source: "Holistic Rules" });
+      }
+    }
+
+    // W vs 6
+    if (!thumbOut && indexUp && middleUp && ringUp && !pinkyUp) {
+      candidates.push({ label: "W", score: 0.90, type: "LETTER", source: "Holistic Rules" });
+      candidates.push({ label: "6", score: 0.88, type: "NUMBER", source: "Holistic Rules" });
+    }
+
+    // F vs OK vs 9
+    if (pinchThumbIndex && middleUp && ringUp && pinkyUp) {
+      candidates.push({ label: "F", score: 0.91, type: "LETTER", source: "Holistic Rules" });
+      candidates.push({ label: "OK", score: 0.89, type: "SIGN", source: "Holistic Rules" });
+      candidates.push({ label: "9", score: 0.87, type: "NUMBER", source: "Holistic Rules" });
+    }
+
+    // I vs J
+    if (!thumbOut && !indexUp && !middleUp && !ringUp && pinkyUp) {
+      const jMotion = detectJTrajectory(state.wristTrail);
+      if (jMotion) {
+        candidates.push({ label: "J", score: 0.92, type: "LETTER", source: "Motion Trajectory" });
+      } else {
+        candidates.push({ label: "I", score: 0.91, type: "LETTER", source: "Holistic Rules" });
+      }
+    }
+
+    // A / S / YES (Closed fist)
+    if (!indexUp && !middleUp && !ringUp && !pinkyUp && !pinchThumbIndex) {
+      if (state.nmm.headNod) {
+        candidates.push({ label: "YES", score: 0.93, type: "SIGN", source: "Fist + Head Nod" });
+      } else if (thumbOut) {
+        candidates.push({ label: "A", score: 0.90, type: "LETTER", source: "Holistic Rules" });
+      } else {
+        candidates.push({ label: "S", score: 0.89, type: "LETTER", source: "Holistic Rules" });
+      }
+    }
+
+    // O / 0
+    if (pinchThumbIndex && !middleUp && !ringUp && !pinkyUp) {
+      candidates.push({ label: "O", score: 0.89, type: "LETTER", source: "Holistic Rules" });
+      candidates.push({ label: "0", score: 0.87, type: "NUMBER", source: "Holistic Rules" });
+    }
+
+    return candidates;
+  }
+
+  function detectJTrajectory(trail) {
+    if (trail.length < 12) return false;
+    const first = trail[0];
+    const mid = trail[Math.floor(trail.length / 2)];
+    const last = trail[trail.length - 1];
+    return (mid.y - first.y > 0.05) && (Math.abs(last.x - mid.x) > 0.04);
+  }
+
+  function detectZTrajectory(trail) {
+    if (trail.length < 14) return false;
+    let dxSignChanges = 0;
+    let prevDx = 0;
+    for (let i = 1; i < trail.length; i++) {
+      const dx = trail[i].x - trail[i - 1].x;
+      if (Math.abs(dx) < 0.008) continue;
+      const s = dx > 0 ? 1 : -1;
+      if (prevDx !== 0 && s !== prevDx) dxSignChanges++;
+      prevDx = s;
+    }
+    return dxSignChanges >= 2;
+  }
+
+  // Banded Dynamic Time Warping (DTW) across 24x64 sequences
+  function computeSequenceDTW(seqA, seqB) {
+    const band = 4;
+    const INF = 1e9;
+    const dp = Array.from({ length: SEQ_LEN + 1 }, () => new Float32Array(SEQ_LEN + 1).fill(INF));
+    dp[0][0] = 0;
+
+    for (let i = 1; i <= SEQ_LEN; i++) {
+      const jStart = Math.max(1, i - band);
+      const jEnd = Math.min(SEQ_LEN, i + band);
+      for (let j = jStart; j <= jEnd; j++) {
+        let frameDist = 0;
+        const offA = (i - 1) * FEAT_DIM;
+        const offB = (j - 1) * FEAT_DIM;
+        for (let k = 0; k < FEAT_DIM; k++) {
+          const d = seqA[offA + k] - seqB[offB + k];
+          frameDist += d * d;
+        }
+        frameDist = Math.sqrt(frameDist / FEAT_DIM);
+        dp[i][j] = frameDist + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
+      }
+    }
+    return dp[SEQ_LEN][SEQ_LEN] / SEQ_LEN;
+  }
+
+  function flattenFrameBuffer(frames) {
+    const flat = new Float32Array(SEQ_LEN * FEAT_DIM);
+    for (let i = 0; i < SEQ_LEN; i++) {
+      const srcIdx = Math.min(frames.length - 1, Math.floor((i / SEQ_LEN) * frames.length));
+      flat.set(frames[srcIdx], i * FEAT_DIM);
+    }
+    return flat;
+  }
+
+  function classifyCustomDTW(currentFlatSeq) {
+    const labels = Object.keys(state.customSigns);
+    if (!labels.length) return [];
+    const results = [];
+    for (const label of labels) {
+      const takes = state.customSigns[label].takes;
+      let bestDist = Infinity;
+      for (const takeArr of takes) {
+        const d = computeSequenceDTW(currentFlatSeq, takeArr);
+        if (d < bestDist) bestDist = d;
+      }
+      // Convert normalized DTW distance into calibrated similarity score
+      const score = Math.max(0, Math.min(0.99, Math.exp(-1.65 * bestDist)));
+      results.push({ label, score, type: "SIGN", source: "Custom DTW Motion" });
+    }
+    return results;
+  }
+
+  async function classifyWithModelsAndRules(holisticOut) {
+    let candidates = classifyHeuristicASL(holisticOut.domHand, holisticOut.secHand, holisticOut.bodyZone);
+
+    if (state.frameBuffer.length >= 12) {
+      const flatSeq = flattenFrameBuffer(state.frameBuffer);
+
+      // 1. Custom DTW Motion Matching
+      const dtwMatches = classifyCustomDTW(flatSeq);
+      candidates = candidates.concat(dtwMatches);
+
+      // 2. Trained TensorFlow.js 1D-CNN
+      if (state.tfModel && state.tfLabels.length >= 2 && typeof tf !== "undefined") {
+        try {
+          const probs = tf.tidy(() => {
+            const input = tf.tensor3d(flatSeq, [1, SEQ_LEN, FEAT_DIM]);
+            return state.tfModel.predict(input).dataSync();
+          });
+          for (let i = 0; i < state.tfLabels.length; i++) {
+            candidates.push({
+              label: state.tfLabels[i],
+              score: probs[i],
+              type: "SIGN",
+              source: "TF.js 1D-CNN"
+            });
+          }
+        } catch (err) {
+          console.warn("TF.js inference skip:", err);
+        }
+      }
+
+      // 3. External ONNX Runtime Session
+      if (state.onnxSession && typeof ort !== "undefined") {
+        try {
+          const inputName = state.onnxSession.inputNames[0];
+          const tensor = new ort.Tensor("float32", flatSeq, [1, SEQ_LEN, FEAT_DIM]);
+          const outMap = await state.onnxSession.run({ [inputName]: tensor });
+          const outTensor = outMap[state.onnxSession.outputNames[0]];
+          const logits = Array.from(outTensor.data);
+          const maxLogit = Math.max(...logits);
+          const exps = logits.map((v) => Math.exp(v - maxLogit));
+          const sumExp = exps.reduce((a, b) => a + b, 0);
+          exps.forEach((e, idx) => {
+            const lbl = state.onnxLabels[idx] || `ONNX_${idx}`;
+            candidates.push({
+              label: lbl,
+              score: e / sumExp,
+              type: "SIGN",
+              source: "ONNX Model"
+            });
+          });
+        } catch (err) {
+          console.warn("ONNX inference skip:", err);
+        }
+      }
+    }
+
+    // Apply Mode Filter & Context Disambiguation (Fix for V/2, W/6, F/OK)
+    candidates = candidates.filter((c) => {
+      if (state.recognitionMode === "LETTERS") return c.type === "LETTER";
+      if (state.recognitionMode === "NUMBERS") return c.type === "NUMBER";
+      return true;
+    });
+
+    // Context boost in Auto Mode
+    candidates.forEach((c) => {
+      if (state.lastCommittedType === "NUMBER" && c.type === "NUMBER") c.score += 0.04;
+      if (state.lastCommittedType === "LETTER" && c.type === "LETTER") c.score += 0.03;
+    });
+
+    // Deduplicate by label keeping highest score
+    const bestByLabel = new Map();
+    for (const c of candidates) {
+      const existing = bestByLabel.get(c.label);
+      if (!existing || c.score > existing.score) {
+        bestByLabel.set(c.label, c);
+      }
+    }
+
+    const sorted = Array.from(bestByLabel.values()).sort((a, b) => b.score - a.score);
+    if (!sorted.length) return null;
+
+    const top = sorted[0];
+    const runnerUpScore = sorted[1] ? sorted[1].score : 0.45;
+    // Margin-calibrated confidence instead of raw assumed percentage
+    const marginBonus = Math.min(0.10, Math.max(0, (top.score - runnerUpScore) * 0.5));
+    const calibratedConf = Math.max(0, Math.min(0.99, top.score * 0.92 + marginBonus));
+
+    return {
+      label: top.label,
+      type: top.type,
+      source: top.source,
+      confidence: calibratedConf,
+      runnerUp: sorted[1] ? sorted[1].label : null
+    };
+  }
+
+  // ==========================================================================
+  // 5. Release-Locked Finite State Machine & Frame Pipeline
+  // ==========================================================================
+  function setFsmState(next) {
+    state.fsmState = next;
+    el.fsmStateText.textContent = next;
+    el.fsmDot.className = "fsm-indicator";
+    if (next === "DETECTING") el.fsmDot.classList.add("detecting");
+    if (next === "COMMITTED") el.fsmDot.classList.add("committed");
+    if (next === "WAIT_FOR_RELEASE") el.fsmDot.classList.add("locked");
+  }
+
+  async function onHolisticResults(results) {
+    const canvas = el.overlayCanvas;
+    const ctx = canvas.getContext("2d");
+    if (el.webcam.videoWidth && canvas.width !== el.webcam.videoWidth) {
+      canvas.width = el.webcam.videoWidth;
+      canvas.height = el.webcam.videoHeight;
+    }
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const holisticOut = extractHolisticFeatureVector(results);
+    drawHolisticSkeleton(ctx, canvas.width, canvas.height, results);
+
+    // Update NMM & Zone HUD
+    el.bodyZoneText.textContent = holisticOut.bodyZone;
+    el.nmmHands.textContent = `Hands: ${holisticOut.handCount}`;
+    el.nmmHands.classList.toggle("active", holisticOut.handCount > 0);
+
+    const browText = state.nmm.browRaise ? "Raised [?]" : state.nmm.browFurrow ? "Furrowed" : "Neutral";
+    el.nmmBrowRaise.textContent = `Eyebrows: ${browText}`;
+    el.nmmBrowRaise.classList.toggle("active", state.nmm.browRaise || state.nmm.browFurrow);
+
+    const headText = state.nmm.headShake ? "Shaking [NEG]" : state.nmm.headNod ? "Nodding" : "Neutral";
+    el.nmmHead.textContent = `Head: ${headText}`;
+    el.nmmHead.classList.toggle("active", state.nmm.headShake || state.nmm.headNod);
+
+    // Custom Multi-Take Recording Capture
+    if (state.isRecordingTake) {
+      state.recordedFrames.push(holisticOut.feat);
+      const pct = Math.min(100, Math.round((state.recordedFrames.length / SEQ_LEN) * 100));
+      el.recordFrameCount.textContent = `${state.recordedFrames.length} / ${SEQ_LEN}`;
+      el.recordProgressBar.style.width = `${pct}%`;
+      if (state.recordedFrames.length >= SEQ_LEN) {
+        finishRecordingTake();
+      }
+      return;
+    }
+
+    const now = performance.now();
+
+    // No hands visible -> reset lock and handle auto-pause spacing/punctuation
+    if (holisticOut.handCount === 0) {
+      state.frameBuffer = [];
+      state.wristTrail = [];
+      state.lockedLabel = null;
+      state.candidateLabel = null;
+      el.holdProgressBar.style.width = "0%";
+      el.liveSignLabel.textContent = "—";
+      el.liveSignSource.textContent = "No hands in frame";
+      el.liveConfidenceText.textContent = "Margin Conf: 0%";
+
+      if (state.fsmState !== "IDLE") setFsmState("IDLE");
+
+      const pauseElapsed = now - state.lastHandSeenTime;
+      if (state.lastHandSeenTime > 0 && state.glossTokens.length > 0) {
+        if (pauseElapsed > 1300 && !state.autoSpaceInserted) {
+          insertWordBoundary();
+          state.autoSpaceInserted = true;
+          el.pauseTimerText.textContent = "Word space inserted";
+        } else if (pauseElapsed > 3200 && !state.autoPeriodInserted) {
+          appendGlossToken(state.nmm.browRaise ? "?" : ".");
+          state.autoPeriodInserted = true;
+          el.pauseTimerText.textContent = "Sentence ended";
+        }
+      }
+      return;
+    }
+
+    // Hands present
+    state.lastHandSeenTime = now;
+    state.autoSpaceInserted = false;
+    state.autoPeriodInserted = false;
+
+    state.frameBuffer.push(holisticOut.feat);
+    if (state.frameBuffer.length > SEQ_LEN) state.frameBuffer.shift();
+
+    if (holisticOut.domHand) {
+      state.wristTrail.push({ x: holisticOut.domHand[8].x, y: holisticOut.domHand[8].y });
+      if (state.wristTrail.length > 20) state.wristTrail.shift();
+    }
+
+    const pred = await classifyWithModelsAndRules(holisticOut);
+    if (!pred) return;
+
+    const confPct = Math.round(pred.confidence * 100);
+    el.liveSignLabel.textContent = pred.label;
+    el.liveSignSource.textContent = pred.source;
+    el.liveConfidenceText.textContent = `Margin Conf: ${confPct}%`;
+
+    // Release-Lock Check: if same sign is still held after commit, stay locked until changed or dropped
+    if (state.fsmState === "WAIT_FOR_RELEASE") {
+      if (pred.label === state.lockedLabel) {
+        el.holdProgressBar.style.width = "100%";
+        return;
+      } else {
+        state.lockedLabel = null;
+        setFsmState("IDLE");
+      }
+    }
+
+    // Dwell Accumulation
+    if (pred.label !== state.candidateLabel) {
+      state.candidateLabel = pred.label;
+      state.candidateStartTime = now;
+      setFsmState("DETECTING");
+      el.holdProgressBar.style.width = "10%";
+      return;
+    }
+
+    const heldMs = now - state.candidateStartTime;
+    const progress = Math.min(100, (heldMs / state.dwellMs) * 100);
+    el.holdProgressBar.style.width = `${progress}%`;
+
+    if (heldMs >= state.dwellMs) {
+      setFsmState("COMMITTED");
+      handleRecognizedSign(pred);
+      state.lockedLabel = pred.label;
+      setFsmState("WAIT_FOR_RELEASE");
+    }
+  }
+
+  function drawHolisticSkeleton(ctx, w, h, results) {
+    const drawPts = (landmarks, color, radius = 3.5) => {
+      if (!landmarks) return;
+      ctx.fillStyle = color;
+      for (const lm of landmarks) {
+        ctx.beginPath();
+        ctx.arc(lm.x * w, lm.y * h, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    };
+    const drawLines = (landmarks, pairs, color) => {
+      if (!landmarks) return;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      for (const [a, b] of pairs) {
+        if (!landmarks[a] || !landmarks[b]) continue;
+        ctx.beginPath();
+        ctx.moveTo(landmarks[a].x * w, landmarks[a].y * h);
+        ctx.lineTo(landmarks[b].x * w, landmarks[b].y * h);
+        ctx.stroke();
+      }
+    };
+
+    const handConns = [
+      [0,1],[1,2],[2,3],[3,4],
+      [0,5],[5,6],[6,7],[7,8],
+      [5,9],[9,10],[10,11],[11,12],
+      [9,13],[13,14],[14,15],[15,16],
+      [13,17],[17,18],[18,19],[19,20],[0,17]
+    ];
+
+    if (results.poseLandmarks) {
+      drawLines(results.poseLandmarks, [[11,12],[11,13],[13,15],[12,14],[14,16]], "rgba(148,163,184,0.5)");
+    }
+    if (results.rightHandLandmarks) {
+      drawLines(results.rightHandLandmarks, handConns, "rgba(56,189,248,0.75)");
+      drawPts(results.rightHandLandmarks, "#38bdf8", 3.5);
+    }
+    if (results.leftHandLandmarks) {
+      drawLines(results.leftHandLandmarks, handConns, "rgba(168,85,247,0.75)");
+      drawPts(results.leftHandLandmarks, "#c084fc", 3.5);
+    }
+  }
+
+  // ==========================================================================
+  // 6. Commit Logic, Uncertain Queue, Auto-Fix & Gloss-to-English Translator
+  // ==========================================================================
+  function handleRecognizedSign(pred) {
+    // If Practice Test is active, route directly to blind grader
+    if (state.practiceActive) {
+      gradePracticeAttempt(pred.label);
+      return;
+    }
+
+    // Route low-margin confidence signs to Uncertain Approval Queue instead of polluting transcript
+    if (pred.confidence < state.confGate) {
+      addReviewChip({
+        kind: "uncertain",
+        label: pred.label,
+        alt: pred.runnerUp,
+        confidence: pred.confidence,
+        type: pred.type
+      });
+      showToast(`Low confidence (${Math.round(pred.confidence * 100)}%) — queued for approval`);
+      return;
+    }
+
+    commitSignToken(pred.label, pred.type);
+  }
+
+  function commitSignToken(label, type = "SIGN") {
+    pushUndoSnapshot();
+
+    // Attach Non-Manual Markers when committing word-level signs
+    let decorated = label;
+    if (type === "SIGN") {
+      if (state.nmm.headShake && !decorated.includes("[NEG]")) decorated += "[NEG]";
+      if (state.nmm.browRaise && !decorated.includes("[?]")) decorated += "[?]";
+    }
+
+    // Merge consecutive fingerspelled letters into a word token
+    if ((type === "LETTER" || type === "NUMBER") &&
+        state.glossTokens.length > 0 &&
+        state.glossTokens[state.glossTokens.length - 1].isSpelled) {
+      state.glossTokens[state.glossTokens.length - 1].text += label;
+    } else {
+      state.glossTokens.push({
+        text: decorated,
+        isSpelled: type === "LETTER" || type === "NUMBER"
+      });
+    }
+
+    state.lastCommittedType = type;
+    renderTranscripts();
+  }
+
+  function insertWordBoundary() {
+    if (!state.glossTokens.length) return;
+    const last = state.glossTokens[state.glossTokens.length - 1];
+    if (last.isSpelled) {
+      last.isSpelled = false;
+      checkFingerspelledAutoFix(last.text);
+    }
+  }
+
+  function appendGlossToken(punct) {
+    pushUndoSnapshot();
+    insertWordBoundary();
+    state.glossTokens.push({ text: punct, isSpelled: false });
+    renderTranscripts();
+  }
+
+  function checkFingerspelledAutoFix(word) {
+    const clean = word.toUpperCase();
+    if (clean.length < 3 || state.customDictionary.has(clean) || BASE_DICTIONARY.includes(clean)) return;
+
+    // Find closest dictionary word within Levenshtein distance <= 2
+    let bestWord = null;
+    let bestDist = 3;
+    for (const dictWord of BASE_DICTIONARY) {
+      if (Math.abs(dictWord.length - clean.length) > 2) continue;
+      const d = levenshtein(clean, dictWord);
+      if (d < bestDist) {
+        bestDist = d;
+        bestWord = dictWord;
+      }
+    }
+    if (bestWord) {
+      addReviewChip({
+        kind: "fix",
+        original: clean,
+        suggestion: bestWord
+      });
+    }
+  }
+
+  function levenshtein(a, b) {
+    const dp = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= b.length; j++) dp[0][j] = j;
+    for (let i = 1; i <= a.length; i++) {
+      for (let j = 1; j <= b.length; j++) {
+        dp[i][j] = a[i - 1] === b[j - 1]
+          ? dp[i - 1][j - 1]
+          : 1 + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
+      }
+    }
+    return dp[a.length][b.length];
+  }
+
+  function addReviewChip(item) {
+    state.reviewQueue.push({ id: Date.now() + Math.random(), ...item });
+    if (state.reviewQueue.length > 5) state.reviewQueue.shift();
+    renderReviewQueue();
+  }
+
+  function renderReviewQueue() {
+    if (!state.reviewQueue.length) {
+      el.queueChipsContainer.innerHTML = `<span class="muted-hint">Uncertain signs (&lt;${Math.round(state.confGate * 100)}% margin confidence) and spelling fixes appear here for 1-tap approval.</span>`;
+      return;
+    }
+
+    el.queueChipsContainer.innerHTML = state.reviewQueue.map((item) => {
+      if (item.kind === "uncertain") {
+        const pct = Math.round(item.confidence * 100);
+        return `
+          <div class="queue-chip" data-approve-id="${item.id}">
+            <span>Approve: <strong>${escapeHtml(item.label)}</strong> (${pct}%)</span>
+            <span class="queue-dismiss" data-dismiss-id="${item.id}" title="Dismiss">&times;</span>
+          </div>
+        `;
+      } else {
+        return `
+          <div class="queue-chip fix-chip" data-fix-id="${item.id}">
+            <span>Fix: ${escapeHtml(item.original)} &rarr; <strong>${escapeHtml(item.suggestion)}</strong></span>
+            <span class="queue-dismiss" data-dismiss-id="${item.id}" title="Dismiss">&times;</span>
+          </div>
+        `;
+      }
+    }).join("");
+
+    el.queueChipsContainer.querySelectorAll("[data-approve-id]").forEach((chip) => {
+      chip.addEventListener("click", (e) => {
+        if (e.target.hasAttribute("data-dismiss-id")) return;
+        const id = Number(chip.getAttribute("data-approve-id"));
+        const idx = state.reviewQueue.findIndex((x) => x.id === id);
+        if (idx >= 0) {
+          const item = state.reviewQueue.splice(idx, 1)[0];
+          commitSignToken(item.label, item.type || "SIGN");
+          renderReviewQueue();
+        }
+      });
+    });
+
+    el.queueChipsContainer.querySelectorAll("[data-fix-id]").forEach((chip) => {
+      chip.addEventListener("click", (e) => {
+        if (e.target.hasAttribute("data-dismiss-id")) return;
+        const id = Number(chip.getAttribute("data-fix-id"));
+        const idx = state.reviewQueue.findIndex((x) => x.id === id);
+        if (idx >= 0) {
+          const item = state.reviewQueue.splice(idx, 1)[0];
+          pushUndoSnapshot();
+          for (let i = state.glossTokens.length - 1; i >= 0; i--) {
+            if (state.glossTokens[i].text.toUpperCase() === item.original) {
+              state.glossTokens[i].text = item.suggestion;
+              break;
+            }
+          }
+          renderTranscripts();
+          renderReviewQueue();
+          showToast(`Replaced ${item.original} with ${item.suggestion} (Undo available)`);
+        }
+      });
+    });
+
+    el.queueChipsContainer.querySelectorAll("[data-dismiss-id]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = Number(btn.getAttribute("data-dismiss-id"));
+        state.reviewQueue = state.reviewQueue.filter((x) => x.id !== id);
+        renderReviewQueue();
+      });
+    });
+  }
+
+  function pushUndoSnapshot() {
+    state.undoStack.push(JSON.parse(JSON.stringify(state.glossTokens)));
+    if (state.undoStack.length > 25) state.undoStack.shift();
+    el.btnUndo.disabled = false;
+  }
+
+  function undoLastAction() {
+    if (!state.undoStack.length) return;
+    state.glossTokens = state.undoStack.pop();
+    el.btnUndo.disabled = state.undoStack.length === 0;
+    renderTranscripts();
+    showToast("Reverted last change");
+  }
+
+  // Structural ASL Gloss -> Natural English Translator
+  function translateGlossToEnglish(rawGloss) {
+    const cleaned = rawGloss.trim();
+    if (!cleaned) return "";
+
+    const sentences = cleaned.split(/(?<=[.?!])\s+/);
+    const out = sentences.map((sent) => {
+      let isQuestion = sent.includes("[?]") || sent.endsWith("?");
+      let isNegated = sent.includes("[NEG]");
+      let text = sent.replace(/\[\?\]/g, "").replace(/\[NEG\]/g, "").replace(/[.?!]+$/, "").trim();
+      if (!text) return "";
+
+      const words = text.split(/\s+/);
+      const timeWords = new Set(["TOMORROW", "TODAY", "YESTERDAY", "NOW", "LATER"]);
+      let frontedTime = null;
+      const filtered = [];
+
+      for (const w of words) {
+        const up = w.toUpperCase();
+        if (timeWords.has(up) && !frontedTime) {
+          frontedTime = up.toLowerCase();
+        } else if (up === "NOT" || up === "NO") {
+          isNegated = true;
+        } else {
+          filtered.push(up);
+        }
+      }
+
+      // Common ASL Topic-Comment reorderings
+      let phrase = filtered.join(" ").toLowerCase();
+      phrase = phrase
+        .replace(/thank you/g, "thank you")
+        .replace(/i love you/g, "I love you")
+        .replace(/work i go/g, "I am going to work")
+        .replace(/school i go/g, "I am going to school")
+        .replace(/home i go/g, "I am going home")
+        .replace(/name you what/g, "what is your name")
+        .replace(/you help me/g, "can you help me");
+
+      if (isNegated && !/(not|don't|no)/.test(phrase)) {
+        phrase = phrase.startsWith("i ")
+          ? phrase.replace(/^i /, "I do not ")
+          : `not ${phrase}`;
+      }
+
+      if (frontedTime) {
+        phrase = `${phrase} ${frontedTime}`;
+      }
+
+      phrase = phrase.replace(/i/g, "I");
+      phrase = phrase.charAt(0).toUpperCase() + phrase.slice(1);
+      return phrase + (isQuestion ? "?" : ".");
+    });
+
+    return out.filter(Boolean).join(" ");
+  }
+
+  function renderTranscripts() {
+    const glossStr = state.glossTokens.map((t) => t.text).join(" ").replace(/\s+([.?])/g, "$1");
+    el.glossOutput.textContent = glossStr;
+    const english = translateGlossToEnglish(glossStr);
+    el.englishOutput.value = english;
+    el.convBigCaption.textContent = english || "Waiting for signs...";
+    el.convGlossSub.textContent = glossStr || "—";
+  }
+
+  // ==========================================================================
+  // 7. Multi-Take Motion Sequence Recording & Strict JSON Validation
+  // ==========================================================================
+  function startRecordingTake() {
+    const raw = el.customSignInput.value.trim().toUpperCase().replace(/[^A-Z0-9 _-]/g, "");
+    if (!raw) {
+      showToast("Enter a sign label first (e.g., COFFEE)");
+      el.customSignInput.focus();
+      return;
+    }
+    state.isRecordingTake = true;
+    state.recordLabel = raw;
+    state.recordedFrames = [];
+    el.btnRecordTake.disabled = true;
+    el.recordStatusText.textContent = `Recording "${raw}" — perform full sign movement now!`;
+    el.recordFrameCount.textContent = `0 / ${SEQ_LEN}`;
+    el.recordProgressBar.style.width = "0%";
+
+    // If camera isn't active, generate a synthetic deterministic take so user can still test pipeline
+    if (!state.camRunning) {
+      const seed = raw.split("").reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+      for (let f = 0; f < SEQ_LEN; f++) {
+        const vec = new Float32Array(FEAT_DIM);
+        for (let k = 0; k < FEAT_DIM; k++) {
+          vec[k] = Math.sin((seed + f * 0.35 + k * 0.2)) * 0.4;
+        }
+        state.recordedFrames.push(vec);
+      }
+      setTimeout(finishRecordingTake, 500);
+    }
+  }
+
+  async function finishRecordingTake() {
+    state.isRecordingTake = false;
+    el.btnRecordTake.disabled = false;
+    const label = state.recordLabel;
+    const flat = flattenFrameBuffer(state.recordedFrames);
+
+    const existing = state.customSigns[label] || { label, takes: [], updatedAt: Date.now() };
+    existing.takes.push(flat);
+    existing.updatedAt = Date.now();
+    await saveSignToDB(existing);
+
+    el.recordStatusText.textContent = `Saved take #${existing.takes.length} for "${label}"`;
+    el.recordFrameCount.textContent = `${SEQ_LEN} / ${SEQ_LEN}`;
+    el.recordProgressBar.style.width = "100%";
+    showToast(`Recorded motion take #${existing.takes.length} for "${label}"`);
+  }
+
+  function exportCustomSignsJson() {
+    const payload = {
+      schema: "asl-studio-motion-v4",
+      exportedAt: new Date().toISOString(),
+      signs: Object.values(state.customSigns).map((item) => ({
+        label: item.label,
+        takes: item.takes.map((arr) => Array.from(arr))
+      }))
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "asl_motion_library_v4.json";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Exported validated v4 motion JSON");
+  }
+
+  async function importCustomSignsJson(file) {
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+
+      // Strict v4 Schema & Numeric Bounds Validation (Fix #6)
+      if (!data || data.schema !== "asl-studio-motion-v4" || !Array.isArray(data.signs)) {
+        throw new Error("Invalid schema: expected asl-studio-motion-v4");
+      }
+      let importedCount = 0;
+      for (const entry of data.signs) {
+        if (!entry || typeof entry.label !== "string" || !/^[A-Z0-9 _-]{1,32}$/.test(entry.label)) {
+          continue;
+        }
+        if (!Array.isArray(entry.takes) || entry.takes.length === 0) continue;
+
+        const validTakes = [];
+        for (const take of entry.takes) {
+          if (!Array.isArray(take) || take.length !== SEQ_LEN * FEAT_DIM) continue;
+          const allFinite = take.every((n) => typeof n === "number" && Number.isFinite(n) && Math.abs(n) <= 50);
+          if (allFinite) validTakes.push(new Float32Array(take));
+        }
+        if (validTakes.length > 0) {
+          await saveSignToDB({
+            label: entry.label,
+            takes: validTakes,
+            updatedAt: Date.now()
+          });
+          importedCount++;
+        }
+      }
+      if (importedCount === 0) {
+        throw new Error("No valid 24x64 finite motion sequences found in file.");
+      }
+      showToast(`Imported ${importedCount} validated sign(s)`);
+    } catch (err) {
+      showToast(`Import rejected: ${err.message}`);
+    }
+  }
+
+  // ==========================================================================
+  // 8. Blind Practice Test & Confusion Matrix (Fix #2: Validated Accuracy)
+  // ==========================================================================
+  function getPracticePool() {
+    const builtIn = ["HELLO", "THANK YOU", "YES", "I LOVE YOU", "MORE", "WORK", "HELP", "L", "V", "Y"];
+    const custom = Object.keys(state.customSigns);
+    return Array.from(new Set([...builtIn, ...custom]));
+  }
+
+  function nextPracticePrompt() {
+    const pool = getPracticePool();
+    state.practiceTarget = pool[Math.floor(Math.random() * pool.length)];
+    el.practiceTargetWord.textContent = state.practiceTarget;
+    el.practiceFeedback.textContent = "Sign this word to the camera (or click Simulate Match / Mark Missed).";
+  }
+
+  function startPracticeDrill() {
+    state.practiceActive = true;
+    el.btnSimPracticeHit.disabled = false;
+    el.btnSkipPractice.disabled = false;
+    nextPracticePrompt();
+    showToast("Blind Practice Test started");
+  }
+
+  function gradePracticeAttempt(predictedLabel) {
+    if (!state.practiceActive || !state.practiceTarget) return;
+    const target = state.practiceTarget;
+    const passed = predictedLabel === target;
+
+    state.practiceStats.total++;
+    if (passed) state.practiceStats.passed++;
+
+    const key = `${target} -> ${predictedLabel}`;
+    state.practiceStats.matrix[key] = (state.practiceStats.matrix[key] || 0) + 1;
+
+    const rate = Math.round((state.practiceStats.passed / state.practiceStats.total) * 100);
+    el.statPassed.textContent = String(state.practiceStats.passed);
+    el.statTotal.textContent = String(state.practiceStats.total);
+    el.statRate.textContent = `${rate}%`;
+    el.validatedAccuracyBadge.innerHTML = `Measured Accuracy: <strong>${rate}% (${state.practiceStats.passed}/${state.practiceStats.total})</strong>`;
+
+    renderConfusionMatrix();
+    showToast(passed ? `Matched "${target}"!` : `Heard "${predictedLabel}" instead of "${target}"`);
+    nextPracticePrompt();
+  }
+
+  function renderConfusionMatrix() {
+    const entries = Object.entries(state.practiceStats.matrix).sort((a, b) => b[1] - a[1]);
+    el.confusionMatrixContainer.innerHTML = entries.map(([pair, count]) => {
+      const [t, p] = pair.split(" -> ");
+      const isHit = t === p;
+      return `
+        <div class="cm-row">
+          <span>Target: <strong>${escapeHtml(t)}</strong> &rarr; Recognized: <strong>${escapeHtml(p)}</strong></span>
+          <span class="${isHit ? "cm-pass" : "cm-fail"}">${isHit ? "PASS" : "CONFUSED"} (&times;${count})</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  // ==========================================================================
+  // 9. On-Device TensorFlow.js 1D-CNN Trainer & ONNX Loader
+  // ==========================================================================
+  async function trainTfjsModel() {
+    const labels = Object.keys(state.customSigns);
+    if (labels.length < 2) {
+      showToast("Record takes for at least 2 different signs first.");
+      return;
+    }
+    if (typeof tf === "undefined") {
+      showToast("TensorFlow.js library not loaded.");
+      return;
+    }
+
+    el.btnTrainTfjs.disabled = true;
+    el.tfjsModelStatus.textContent = "Training...";
+    el.tfjsTrainLog.textContent = "Building 1D-CNN sequence tensors...";
+
+    try {
+      const xsData = [];
+      const ysData = [];
+      labels.forEach((lbl, classIdx) => {
+        for (const take of state.customSigns[lbl].takes) {
+          xsData.push(Array.from(take));
+          ysData.push(classIdx);
+        }
+      });
+
+      const numSamples = xsData.length;
+      const flatX = new Float32Array(numSamples * SEQ_LEN * FEAT_DIM);
+      xsData.forEach((arr, i) => flatX.set(arr, i * SEQ_LEN * FEAT_DIM));
+
+      const xTensor = tf.tensor3d(flatX, [numSamples, SEQ_LEN, FEAT_DIM]);
+      const yTensor = tf.oneHot(tf.tensor1d(ysData, "int32"), labels.length);
+
+      const model = tf.sequential();
+      model.add(tf.layers.conv1d({
+        inputShape: [SEQ_LEN, FEAT_DIM],
+        filters: 32,
+        kernelSize: 3,
+        activation: "relu",
+        padding: "same"
+      }));
+      model.add(tf.layers.globalAveragePooling1d());
+      model.add(tf.layers.dense({ units: 32, activation: "relu" }));
+      model.add(tf.layers.dense({ units: labels.length, activation: "softmax" }));
+
+      model.compile({
+        optimizer: tf.train.adam(0.005),
+        loss: "categoricalCrossentropy",
+        metrics: ["accuracy"]
+      });
+
+      await model.fit(xTensor, yTensor, {
+        epochs: 28,
+        shuffle: true,
+        callbacks: {
+          onEpochEnd: (epoch, logs) => {
+            if ((epoch + 1) % 7 === 0) {
+              el.tfjsTrainLog.textContent = `Epoch ${epoch + 1}/28 — loss: ${logs.loss.toFixed(3)}, acc: ${(logs.acc * 100).toFixed(0)}%`;
+            }
+          }
+        }
+      });
+
+      xTensor.dispose();
+      yTensor.dispose();
+
+      state.tfModel = model;
+      state.tfLabels = labels;
+      el.tfjsModelStatus.textContent = `Active (${labels.length} signs)`;
+      showToast("TF.js 1D-CNN model trained and active!");
+    } catch (err) {
+      el.tfjsTrainLog.textContent = `Training error: ${err.message}`;
+      el.tfjsModelStatus.textContent = "Error";
+    } finally {
+      el.btnTrainTfjs.disabled = false;
+    }
+  }
+
+  async function loadOnnxModelFile(file) {
+    if (typeof ort === "undefined") {
+      showToast("ONNX Runtime Web not available.");
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      state.onnxSession = await ort.InferenceSession.create(buf);
+      el.onnxModelStatus.textContent = `Loaded: ${file.name}`;
+      showToast(`ONNX model "${file.name}" ready`);
+    } catch (err) {
+      el.onnxModelStatus.textContent = `Load failed: ${err.message}`;
+      showToast("Failed to load .onnx model");
+    }
+  }
+
+  async function loadOnnxLabelsFile(file) {
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (!Array.isArray(parsed) || !parsed.every((s) => typeof s === "string")) {
+        throw new Error("Labels JSON must be an array of strings.");
+      }
+      state.onnxLabels = parsed;
+      showToast(`Loaded ${parsed.length} ONNX class labels`);
+    } catch (err) {
+      showToast(`Labels error: ${err.message}`);
+    }
+  }
+
+  // ==========================================================================
+  // 10. Speech Synthesis & Web Speech API Partner Microphone
+  // ==========================================================================
+  function speakText(text) {
+    const clean = (text || "").trim();
+    if (!clean) {
+      showToast("Nothing to speak yet");
+      return;
+    }
+    if (!("speechSynthesis" in window)) {
+      showToast("Speech synthesis not supported in this browser");
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(clean);
+    utter.rate = 0.98;
+    window.speechSynthesis.speak(utter);
+  }
+
+  let partnerRecognizer = null;
+  let partnerListening = false;
+
+  function togglePartnerMic() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      showToast("Voice-to-text not supported here — partner can type in the box.");
+      el.partnerReplyBox.focus();
+      return;
+    }
+
+    if (partnerListening && partnerRecognizer) {
+      partnerRecognizer.stop();
+      return;
+    }
+
+    partnerRecognizer = new SpeechRec();
+    partnerRecognizer.lang = "en-US";
+    partnerRecognizer.interimResults = true;
+    partnerRecognizer.continuous = false;
+
+    partnerRecognizer.onstart = () => {
+      partnerListening = true;
+      el.btnPartnerMic.textContent = "Listening... (Tap to Stop)";
+    };
+    partnerRecognizer.onresult = (event) => {
+      let transcript = "";
+      for (let i = 0; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript;
+      }
+      el.partnerReplyBox.value = transcript;
+    };
+    partnerRecognizer.onerror = () => {
+      partnerListening = false;
+      el.btnPartnerMic.textContent = "Start Mic Reply";
+    };
+    partnerRecognizer.onend = () => {
+      partnerListening = false;
+      el.btnPartnerMic.textContent = "Start Mic Reply";
+    };
+    partnerRecognizer.start();
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[ch]));
+  }
+
+  // ==========================================================================
+  // 11. Event Wiring & Initialization
+  // ==========================================================================
+  function bindEvents() {
+    el.btnStartCam.addEventListener("click", () => {
+      if (state.camRunning) stopCamera();
+      else startCamera();
+    });
+    el.btnFlipCam.addEventListener("click", flipCamera);
+    el.btnHudFlip.addEventListener("click", flipCamera);
+    el.btnComplexity.addEventListener("click", toggleComplexity);
+
+    // Recognition Mode segmented buttons
+    document.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.recognitionMode = btn.getAttribute("data-mode");
+        showToast(`Mode: ${state.recognitionMode}`);
+      });
+    });
+
+    // Interactive Demo / Simulator Chips
+    document.querySelectorAll(".chip-sim").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const simType = chip.getAttribute("data-sim-type");
+        const val = chip.getAttribute("data-sim-val");
+        if (simType === "sign") {
+          el.liveSignLabel.textContent = val;
+          el.liveSignSource.textContent = "Simulator";
+          el.liveConfidenceText.textContent = "Margin Conf: 94%";
+          handleRecognizedSign({ label: val, type: "SIGN", confidence: 0.94 });
+        } else if (simType === "nmm") {
+          if (val === "BROW_RAISE") {
+            state.nmm.browRaise = !state.nmm.browRaise;
+            el.nmmBrowRaise.textContent = `Eyebrows: ${state.nmm.browRaise ? "Raised [?]" : "Neutral"}`;
+            el.nmmBrowRaise.classList.toggle("active", state.nmm.browRaise);
+          } else if (val === "HEAD_SHAKE") {
+            state.nmm.headShake = !state.nmm.headShake;
+            el.nmmHead.textContent = `Head: ${state.nmm.headShake ? "Shaking [NEG]" : "Neutral"}`;
+            el.nmmHead.classList.toggle("active", state.nmm.headShake);
+          }
+        } else if (simType === "uncertain") {
+          addReviewChip({
+            kind: "uncertain",
+            label: val,
+            alt: chip.getAttribute("data-sim-alt"),
+            confidence: 0.74,
+            type: "SIGN"
+          });
+          showToast(`Queued uncertain sign "${val}" (74%)`);
+        } else if (simType === "spell") {
+          pushUndoSnapshot();
+          state.glossTokens.push({ text: val, isSpelled: false });
+          renderTranscripts();
+          checkFingerspelledAutoFix(val);
+        }
+      });
+    });
+
+    // Transcript & Undo Controls
+    el.btnUndo.addEventListener("click", undoLastAction);
+    el.btnConvUndo.addEventListener("click", undoLastAction);
+    el.btnRefreshEnglish.addEventListener("click", () => {
+      el.englishOutput.value = translateGlossToEnglish(el.glossOutput.textContent);
+      el.convBigCaption.textContent = el.englishOutput.value;
+    });
+    el.btnCopyEnglish.addEventListener("click", async () => {
+      const txt = el.englishOutput.value.trim();
+      if (!txt) return showToast("Nothing to copy");
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast("Copied English caption to clipboard!");
+      } catch (_) {
+        el.englishOutput.select();
+        document.execCommand("copy");
+        showToast("Copied text!");
+      }
+    });
+    el.btnSpeakEnglish.addEventListener("click", () => speakText(el.englishOutput.value));
+    el.btnConvSpeak.addEventListener("click", () => speakText(el.convBigCaption.textContent));
+
+    el.btnAddSpace.addEventListener("click", () => {
+      insertWordBoundary();
+      showToast("Word boundary added");
+    });
+    el.btnAddPeriod.addEventListener("click", () => appendGlossToken(state.nmm.browRaise ? "?" : "."));
+    el.btnBackspace.addEventListener("click", () => {
+      if (!state.glossTokens.length) return;
+      pushUndoSnapshot();
+      state.glossTokens.pop();
+      renderTranscripts();
+    });
+
+    const clearTranscript = () => {
+      pushUndoSnapshot();
+      state.glossTokens = [];
+      state.reviewQueue = [];
+      renderTranscripts();
+      renderReviewQueue();
+    };
+    el.btnClearAll.addEventListener("click", clearTranscript);
+    el.btnConvClear.addEventListener("click", clearTranscript);
+
+    // Tabs
+    document.querySelectorAll(".tab-btn").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((t) => {
+          t.classList.remove("active");
+          t.setAttribute("aria-selected", "false");
+        });
+        document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+        tab.classList.add("active");
+        tab.setAttribute("aria-selected", "true");
+        document.getElementById(tab.getAttribute("data-tab")).classList.add("active");
+      });
+    });
+
+    // Motion Recorder & JSON Import/Export
+    el.btnRecordTake.addEventListener("click", startRecordingTake);
+    el.btnExportJson.addEventListener("click", exportCustomSignsJson);
+    el.importJsonInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) importCustomSignsJson(e.target.files[0]);
+      e.target.value = "";
+    });
+
+    // Practice Test
+    el.btnStartPractice.addEventListener("click", startPracticeDrill);
+    el.btnSimPracticeHit.addEventListener("click", () => gradePracticeAttempt(state.practiceTarget));
+    el.btnSkipPractice.addEventListener("click", () => gradePracticeAttempt("MISSED"));
+
+    // AI Models & Sliders
+    el.btnTrainTfjs.addEventListener("click", trainTfjsModel);
+    el.onnxFileInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) loadOnnxModelFile(e.target.files[0]);
+    });
+    el.onnxLabelsInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) loadOnnxLabelsFile(e.target.files[0]);
+    });
+
+    el.confGateSlider.addEventListener("input", () => {
+      state.confGate = Number(el.confGateSlider.value) / 100;
+      el.confGateVal.textContent = `${el.confGateSlider.value}%`;
+    });
+    el.dwellSlider.addEventListener("input", () => {
+      state.dwellMs = Number(el.dwellSlider.value) * 10;
+      el.dwellVal.textContent = `${(state.dwellMs / 1000).toFixed(2)}s`;
+    });
+    el.btnAddDictWord.addEventListener("click", () => {
+      const w = el.customDictInput.value.trim().toUpperCase();
+      if (!w) return;
+      state.customDictionary.add(w);
+      el.customDictInput.value = "";
+      showToast(`Added "${w}" to personal dictionary`);
+    });
+
+    // Full-Screen Conversation Mode
+    el.btnConversationMode.addEventListener("click", () => {
+      el.convBigCaption.textContent = el.englishOutput.value || "Waiting for signs...";
+      el.convGlossSub.textContent = el.glossOutput.textContent || "—";
+      el.conversationModal.classList.remove("hidden");
+    });
+    el.btnCloseConv.addEventListener("click", () => {
+      el.conversationModal.classList.add("hidden");
+    });
+    el.btnPartnerMic.addEventListener("click", togglePartnerMic);
+    document.querySelectorAll(".chip-reply").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        el.partnerReplyBox.value = chip.getAttribute("data-reply");
+      });
+    });
+  }
+
+  // Boot
+  if (!window.isSecureContext) {
+    el.insecureBanner.classList.remove("hidden");
+  }
+  el.btnComplexity.textContent = state.liteMode ? "Lite Mode" : "High Detail";
+  bindEvents();
+  loadCustomSignsFromDB();
+})();
