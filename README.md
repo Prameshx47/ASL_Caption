@@ -1,1 +1,53 @@
-# ASL_Caption
+# ASL Live Caption Studio (v4.1 — Mobile & iOS Safari Edition)
+
+A privacy-first, browser-native **American Sign Language to Text (SL2T)** live captioning and two-way communication web application. Everything runs **100% locally on your device** (iPhone Safari, iPad, Mac, or Windows)—no video frames or sign recordings are ever uploaded to an external server.
+
+## Repository Structure
+
+```text
+├── README.md     # Project documentation & setup guide
+├── index.html    # Main application layout, PWA meta tags, & Conversation Mode UI
+├── style.css     # Responsive mobile-first styling, safe-area insets, & HUD themes
+└── script.js     # MediaPipe Holistic tracking, DTW/TF.js/ONNX AI engine, & FSM logic
+```
+
+## Key Features
+
+1. **Full Upper-Body, Face & Dual-Hand Tracking (MediaPipe Holistic):**
+   - Tracks both hands, upper-body pose anchors (`Forehead`, `Chin`, `Chest`, `Neutral`), and facial Non-Manual Markers (eyebrow raise `[?]`, brow furrow, headshake `[NEG]`, head nod).
+   - Includes a **Mobile Lite / High Detail** complexity toggle and frame concurrency lock optimized for iPhone Safari.
+2. **Temporal Motion AI (DTW + TensorFlow.js + ONNX):**
+   - **Built-in ASL Lexicon:** Full ASL fingerspelling alphabet (`A–Z`, including dynamic motion `J` & `Z`), numbers (`0–9`), single-hand signs, and two-hand relational signs (`MORE`, `WORK`, `FRIEND`, `MEET`, `DIFFERENT`, `WITH`, `ALL DONE`).
+   - **Multi-Take Motion Sequence Recorder:** Record full 24-frame movement clips across varied angles and signing speeds, saved locally in `IndexedDB`.
+   - **Banded Dynamic Time Warping (DTW):** Speed-tolerant motion matching across your recorded takes.
+   - **In-Browser TensorFlow.js 1D-CNN:** Train a custom neural sequence classifier directly on your personal takes.
+   - **External `.onnx` Model Loader:** Import custom PyTorch/ONNX models (`[1, 24, 64]` `float32` input tensor) trained on datasets like WLASL or ASL Citizen.
+3. **Anti-Spam & Precision Safeguards:**
+   - **Release-Locked Finite State Machine (`IDLE → DETECTING → COMMITTED → WAIT_FOR_RELEASE`):** Prevents held signs from repeating uncontrollably.
+   - **Parallel 1-Hand & 2-Hand Auto Mode:** Evaluates dominant-hand and two-hand signs simultaneously with context-aware disambiguation (`V/2`, `W/6`, `F/OK`).
+   - **Uncertain Queue & Non-Destructive Auto-Fix:** Low-margin predictions route to a tap-to-approve queue, and spelling suggestions always include 1-click **Undo**.
+4. **Practice Test & Confusion Matrix:**
+   - Blind practice drills calculate your real, validated pass/fail accuracy per sign rather than assumed confidence scores.
+5. **Dual Output & Full-Screen Two-Way Conversation Mode:**
+   - Displays raw `ASL Gloss` alongside editable `Natural English`.
+   - Full-screen **Conversation Mode** pairs oversized captions and Text-to-Speech (TTS) with a two-way reply box (typing + Web Speech API voice-to-text) for communicating with hearing partners.
+
+## Deploying Privately via GitHub Pages (For iPhone Safari)
+
+> **Important:** iOS Safari blocks camera access on local `file://` pages and requires an `https://` origin.
+
+1. Create a new repository on GitHub (set to **Private** if you want to keep the source code private).
+2. Upload all four files (`README.md`, `index.html`, `style.css`, `script.js`) to the root of your repository.
+3. Open **Settings → Pages** in your repository:
+   - Under **Build and deployment → Source**, select **Deploy from a branch**.
+   - Select the `main` branch and `/ (root)` folder, then click **Save**.
+4. Wait 1–2 minutes for GitHub to publish your `https://<username>.github.io/<repo-name>/` URL.
+5. Open that URL in **Safari** on your iPhone, tap **Start Camera**, and optionally tap **Share → Add to Home Screen** for a full-screen app experience.
+
+## Privacy & Third-Party Libraries
+
+- **Zero Server Telemetry:** All camera frames, landmarks, custom training clips, and transcripts stay inside your browser's memory and `IndexedDB`.
+- **Open-Source Client Libraries (Loaded via CDN):**
+  - `@mediapipe/holistic` & `@mediapipe/camera_utils` (Apache 2.0)
+  - `@tensorflow/tfjs` (Apache 2.0)
+  - `onnxruntime-web` (MIT)
