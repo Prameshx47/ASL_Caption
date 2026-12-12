@@ -2,12 +2,12 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ASL Studio" />
   <meta name="theme-color" content="#0b101b" />
-  <title>ASL Live Caption Studio v4.1 — Mobile &amp; iOS Safari</title>
+  <title>ASL Live Caption Studio v5.0 — Mobile &amp; iOS Safari</title>
   <link rel="stylesheet" href="style.css" />
 
   <!-- MediaPipe Holistic & TensorFlow.js / ONNX Runtime Web -->
@@ -24,7 +24,7 @@
   <!-- Top App Header -->
   <header class="app-header">
     <div class="brand-group">
-      <div class="brand-badge">ASL v4.1</div>
+      <div class="brand-badge">ASL v5.0</div>
       <div>
         <h1>ASL Live Caption Studio</h1>
         <p class="subtitle">Holistic Motion AI &bull; iOS Safari Ready &bull; 100% Local</p>
@@ -44,6 +44,36 @@
       </button>
     </div>
   </header>
+
+<details id="lab">
+<summary>Video lab <small>  /  Review signs & compare transcripts</small></summary>
+<div class="labgrid">
+<div>
+<label>01 &nbsp; Select a local recording<input id="clipFile" type="file" accept="video/*"></label>
+<video id="clip" playsinline muted controls preload="auto"></video>
+<div class="labrow"><select id="rate" aria-label="Samples per second"><option value="6">6 fps · Quick</option><option selected value="12">12 fps · Standard</option><option value="24">24 fps · Detailed</option></select>
+<button id="scan" disabled>Analyze clip</button><button id="cancelScan" disabled>Stop</button></div>
+<progress id="done" value="0" max="1"></progress>
+<p role="status" id="report">Up to 60 seconds. Video stays on this device. Model files load online.</p>
+</div>
+<div>
+<strong>02 &nbsp; Inspect candidate signs</strong>
+<p>Tap a match to replay at half speed. Scores reflect rule or model strength, not accuracy. Rapid movements can be missed.</p>
+<div id="matches"></div>
+<details><summary>Teach a sign from this clip</summary>
+<p>Choose a segment with one sign. Saving adds motion features to your local training library. Use different clips for testing.</p>
+<label>Sign label<input id="signName" maxlength="40"></label>
+<div class="labrow"><label>Start (s)<input id="fromSec" type="number" min="0" step=".001"></label><label>End (s)<input id="toSec" type="number" min="0" step=".001"></label></div>
+<button id="learn" disabled>Save training example</button><p id="learnStatus" role="status"></p></details>
+<label>Reviewed English transcript<textarea id="draft" placeholder="Write your interpretation after review"></textarea></label>
+<label>Google SL2T output · manual<textarea id="pixel" placeholder="Paste unedited Pixel output for this clip"></textarea></label>
+<label>Signer’s intended English<textarea id="truth" placeholder="Enter a reference to compare wording"></textarea></label>
+<output id="scores"></output>
+<p>Word error rate counts insertions, deletions and substitutions. Lower is closer wording. Valid translations can differ.</p>
+<button id="saveLab" disabled>Export review · JSON</button>
+</div>
+</div>
+</details>
 
   <!-- Interactive Demo / Simulator Bar (Works with or without camera) -->
   <section class="demo-bar" aria-label="Interactive ASL Simulator">
@@ -357,3 +387,4 @@
   <script src="script.js"></script>
 </body>
 </html>
+
