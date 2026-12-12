@@ -7,8 +7,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ASL Studio" />
   <meta name="theme-color" content="#0b101b" />
-  <title>ASL Live Caption Studio v7.3 — Mobile &amp; iOS Safari</title>
-  <link rel="stylesheet" href="style.css?v=73" />
+  <title>ASL Live Caption Studio v8.0 — Mobile &amp; iOS Safari</title>
+  <link rel="stylesheet" href="style.css?v=80" />
 
   <!-- MediaPipe Holistic & TensorFlow.js / ONNX Runtime Web -->
   <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js" crossorigin="anonymous"></script>
@@ -24,7 +24,7 @@
   <!-- Top App Header -->
   <header class="app-header">
     <div class="brand-group">
-      <div class="brand-badge">ASL v7.3</div>
+      <div class="brand-badge">ASL v8.0</div>
       <div>
         <h1>ASL Live Caption Studio</h1>
         <p class="subtitle">Holistic Motion AI &bull; On-device processing</p>
@@ -175,6 +175,29 @@
       </div>
 
       <div class="expression-line" id="faceCues">Camera expressions · waiting for face</div>
+      <details id="coach" class="gloss-tools">
+        <summary>Practice studio · Facial grammar &amp; A–Z</summary>
+        <p>Try a phrase in parts. Camera feedback checks one visible cue at a time. Live captioning continues during practice.</p>
+        <div class="gloss-meta"><select id="lesson" aria-label="Choose a facial grammar lesson"></select>
+          <button id="neutralFace" type="button" class="btn btn-secondary btn-xs">Set neutral face</button></div>
+        <p id="calibration" role="status">Optional · Relax your brows and open your eyes naturally before setting.</p>
+        <div class="practice-card">
+          <div id="coachPhrase"></div>
+          <strong id="coachTarget"></strong>
+          <div id="coachStep"></div>
+          <div id="coachStatus"></div>
+        </div>
+        <div class="gloss-meta">
+          <button type="button" class="btn btn-secondary btn-xs" id="coachBack">Back</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="addExample">Add example to gloss</button>
+          <button type="button" class="btn btn-primary btn-xs" id="coachNext">Next</button>
+        </div>
+        <form class="gloss-meta" id="spellForm">
+          <input id="spellTarget" aria-label="Word to fingerspell" required placeholder="Any name or word" value="BOOK">
+          <button type="submit" class="btn btn-secondary btn-xs">Practice A–Z</button>
+        </form>
+        <p>Explore HandSpeak in a new tab · <a target="_blank" rel="noopener noreferrer" href="https://www.handspeak.com/">Dictionary</a> <a target="_blank" rel="noopener noreferrer" id="lessonLink">Related lesson</a></p>
+      </details>
       <!-- Uncertain Word Approval Queue & Non-Destructive Auto-Fix -->
       <div class="queue-card" id="reviewQueueCard">
         <div class="queue-header">
@@ -428,6 +451,6 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="script.js?v=73"></script>
+  <script src="script.js?v=80"></script>
 </body>
 </html>
