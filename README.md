@@ -1,6 +1,14 @@
-# ASL Live Caption Studio (v4.1 — Mobile & iOS Safari Edition)
+# ASL Live Caption Studio v5.0
 
-A privacy-first, browser-native **American Sign Language to Text (SL2T)** live captioning and two-way communication web application. Everything runs **100% locally on your device** (iPhone Safari, iPad, Mac, or Windows)—no video frames or sign recordings are ever uploaded to an external server.
+Experimental sign recognition and video review. This project is independent of Google DeepMind. It produces candidate labels, not reliable sentence translations. The browser downloads dependencies online and processes clips on device.
+
+## Video lab
+
+1. Stop the camera. Open Video lab and select a browser-playable clip up to 60 seconds. Start with 6 fps on mobile. A higher rate costs more processing time.
+2. Tap a candidate to replay it at half speed. Repeated labels spanning at least two samples and roughly 160 ms appear for review. Scores are ranking signals. A wrong sign can score highly.
+3. Optional training uses the selected interval, up to four seconds, and your own label. At least four samples and 70% hand coverage are required. Saved features enter the local custom motion library. Use separate recordings for practice and evaluation.
+4. For comparison, enter a reviewed transcript and an independently obtained Google Pixel SL2T transcript for the same signing. Supply the signer's intended English. Word error rate uses normalized English words and can exceed 100%. A human-edited result measures the review workflow, not raw model accuracy. Check meaning, names and negation separately. Blank inputs are unscored.
+5. Export JSON for timestamps, ranked labels, coverage per frame, transcripts and scores. No pixels or training vectors are included. Treat transcripts as private. Changing files clears the current review.
 
 ## Repository Structure
 
@@ -51,3 +59,4 @@ A privacy-first, browser-native **American Sign Language to Text (SL2T)** live c
   - `@mediapipe/holistic` & `@mediapipe/camera_utils` (Apache 2.0)
   - `@tensorflow/tfjs` (Apache 2.0)
   - `onnxruntime-web` (MIT)
+
