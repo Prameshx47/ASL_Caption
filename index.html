@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ASL Studio" />
   <meta name="theme-color" content="#0b101b" />
-  <title>ASL Live Caption Studio v5.0 — Mobile &amp; iOS Safari</title>
+  <title>ASL Live Caption Studio v6.0 — Mobile &amp; iOS Safari</title>
   <link rel="stylesheet" href="style.css" />
 
   <!-- MediaPipe Holistic & TensorFlow.js / ONNX Runtime Web -->
@@ -24,7 +24,7 @@
   <!-- Top App Header -->
   <header class="app-header">
     <div class="brand-group">
-      <div class="brand-badge">ASL v5.0</div>
+      <div class="brand-badge">ASL v6.0</div>
       <div>
         <h1>ASL Live Caption Studio</h1>
         <p class="subtitle">Holistic Motion AI &bull; iOS Safari Ready &bull; 100% Local</p>
@@ -154,8 +154,8 @@
         <div class="mode-toolbar">
           <div class="segmented-control" role="group" aria-label="Recognition Mode">
             <button class="seg-btn active" data-mode="AUTO">Auto (1H + 2H)</button>
-            <button class="seg-btn" data-mode="LETTERS">Letters (A-Z)</button>
-            <button class="seg-btn" data-mode="NUMBERS">Numbers (0-9)</button>
+            <button class="seg-btn" data-mode="LETTERS">Letters</button>
+            <button class="seg-btn" data-mode="NUMBERS">Numbers</button>
           </div>
           <div class="accuracy-badge" id="validatedAccuracyBadge" title="Measured from your Practice Test sessions">
             Measured Accuracy: <strong>Untested</strong>
@@ -306,7 +306,8 @@
 
         <div class="panel-section">
           <h3>2. External ONNX Runtime Model (.onnx)</h3>
-          <p class="panel-desc">Load a PyTorch/ONNX sequence model exported with input tensor <code>[1, 24, 64]</code> (<code>float32</code>) and optional <code>labels.json</code>.</p>
+          <p class="panel-desc">Float32 sign classifier with output [1, classes]. Choose the matching schema before loading.</p>
+          <label>Input <select id="schema"><option value="64">Legacy [1,24,64]</option><option value="161">Experimental [1,T,161]</option></select></label> <label>V6 steps <input id="steps" type="number" value="24" min="4" max="256"></label>
           <div class="onnx-upload-grid">
             <label class="btn btn-secondary file-label">
               Load .ONNX Weights
