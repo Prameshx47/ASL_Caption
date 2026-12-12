@@ -9,7 +9,7 @@ function load(now=()=>1000,overrides={}){
   Object.assign(box,overrides);
   const code=src.slice(0,src.indexOf('  // Boot')).replace("if(ui('lab'))setupLab();",'')
     .replace('drawHolisticSkeleton(ctx, canvas.width, canvas.height, results);','');
-  vm.runInNewContext(code+'globalThis.api={speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
+  vm.runInNewContext(code+'globalThis.api={relativeBeamMass,handFeatures129,BASE_DICTIONARY,lexiconTrie,prefixBonus,agreeLetters,alignSymbols,speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
   return box.api;
 }
 const hand=(x=.5)=>Array.from({length:21},(_,i)=>({x:x+i*.003,y:.5-i*.003,z:0}));
@@ -420,4 +420,209 @@ test('speech tools refuse remote voices and recognition without local processing
   window.SpeechRecognition=class {processLocally=false;start(){assert.equal(this.processLocally,true);heard++;}};
   a.togglePartnerMic();
   assert.equal(heard,1);
+});
+
+// v7.1.1 runtime regressions
+test('superseded frame preserves a pending dwell and its start time',async()=>{
+  const a=load(()=>150);
+  Object.assign(a.state,{onnxShape:[1,4,161],onnxSession:{inputNames:['x'],outputNames:['y'],
+    run:async()=>{throw Error('Superseded frame');}}});
+  for(const t of [0,50,100])a.track(R,t);
+  Object.assign(a.state,{candidateLabel:'HELP',candidateStartTime:50,fsmState:'DETECTING'});
+  await a.onHolisticResults(R);
+  assert.equal(a.state.candidateLabel,'HELP');
+  assert.equal(a.state.candidateStartTime,50);
+  assert.equal(a.state.fsmState,'DETECTING');
+});
+test('relative CTC beam mass survives low absolute probability and extreme log shifts',()=>{
+  const a=load();
+  const mass=x=>a.relativeBeamMass([x,x-5,x-9].map(logProb=>({logProb})));
+  for(const lp of [24*Math.log(.4),-1000]){
+    assert.ok(mass(lp)[0]>.99);
+    assert.ok(Math.abs(mass(lp)[0]-mass(0)[0])<1e-10);
+  }
+});
+test('uncertain personal classifier preserves AUTO heuristic and close cue above rejection margin',async()=>{
+  const tf={tidy:fn=>fn(),tensor3d:()=>({})};
+  const a=load(undefined,{tf}),engine=a.makeEngine(a.state);
+  const h=hand();
+  h[4]={x:.9,y:.4,z:0};
+  for(const i of [8,12,16,20])h[i]={x:.5,y:.29,z:0};
+  let input;
+  for(let i=0;i<24;i++)input=a.track({rightHandLandmarks:h},i*50);
+  input.bodyZone='Forehead';
+  let calls=0;
+  Object.assign(a.state,{tfLabels:['ONE','TWO'],tfModel:{predict(){calls++;return {dataSync:()=>[.5,.5]};}}});
+  const result=await engine.classifyWithModelsAndRules(input);
+  assert.equal(calls,1);
+  assert.equal(result?.label,'HELLO');
+  const flat=a.flattenFrameBuffer(a.state.frameBuffer.map(row=>row.feat));
+  a.state.customSigns.OTHER={takes:[flat.map(x=>x+.21)]};
+  const close=await engine.classifyWithModelsAndRules(input);
+  assert.ok(close?.margin>=.15&&close.margin<.22);
+  assert.ok(close.uncertainFlags.includes('CLOSE_ALTERNATIVE'));
+});
+test('palm width alone cannot activate a collapsed fingertip pose',()=>{
+  const a=load(),h=hand();
+  for(const [tip,mcp] of [[4,2],[8,5],[12,9],[16,13],[20,17]])h[tip]=h[mcp];
+  const input=a.track({rightHandLandmarks:h},0);
+  assert.equal(a.activePose(input,a.state.frameBuffer),false);
+});
+test('late send rejection after watchdog is consumed',async()=>{
+  let reject,fire;
+  const a=load(undefined,{setTimeout(fn){fire=fn;}});
+  await a.initHolisticIfNeeded();
+  a.state.holistic.send=()=>new Promise((_,r)=>{reject=r;});
+  const task=a.processFrame(0);
+  fire();
+  await assert.rejects(task,/timed out/);
+  reject(Error('late send'));
+  await new Promise(r=>setImmediate(r));
+  assert.equal(a.state.activeFrame,null);
+});
+test('voice list change warms only local English speech before the first tap',()=>{
+  let voices=[],count=0,spoken;
+  const speechSynthesis={getVoices(){count++;return voices;},cancel(){},speak(u){spoken=u.voice;}};
+  const a=load(undefined,{window:{innerWidth:1200,speechSynthesis},SpeechSynthesisUtterance:class {}});
+  voices=[{localService:false,lang:'en-US'},{localService:true,lang:'en-CA'}];
+  speechSynthesis.onvoiceschanged();
+  a.speakText('test');
+  assert.equal(count,2);
+  assert.equal(spoken,voices[1]);
+});
+
+// v7.2 rolling CTC
+test('129 channels use post-resampling deltas, normalized palm cross product and safe zeros',()=>{
+  const a=load(),xyz=new Float32Array(126);
+  xyz[15]=.5;xyz[52]=.25;xyz[63+15]=1;
+  const x=a.handFeatures129(xyz);
+  assert.equal(x.length,258);
+  assert.equal(x[63+15],0);
+  assert.equal(x[128],1);
+  assert.equal(x[129+63+15],.5);
+  assert.equal(x[257],0);
+  assert.deepEqual([...a.modelShape('129',24)],[1,24,129]);
+  assert.throws(()=>a.modelShape('129',3));
+});
+test('local agreement waits, emits only new letters, and keeps blank-separated repeats',()=>{
+  const a=load(),s={};
+  function emit(end,...tokens){
+    return a.agreeLetters(s,tokens.map(([ch,start,stop])=>({ch,lo:(start-end+400)/400,hi:(stop-end+400)/400})),end,400);
+  }
+  assert.equal(emit(400,['A',50,150],['L',200,310]),'');
+  assert.equal(emit(450,['A',50,150],['L',200,310],['L',350,410]),'AL');
+  assert.equal(emit(550,['L',200,310],['L',350,410],['X',480,510]),'L');
+  assert.equal(emit(600,['L',200,310],['L',350,410],['O',480,510]),'');
+  assert.equal(emit(650,['L',250,310],['L',350,410],['O',480,510]),'O');
+  assert.equal(emit(700,['L',300,310],['L',350,410],['O',480,510]),'');
+  assert.equal(emit(1500,['O',1200,1300]),'');
+});
+test('live 129 model commits stable letters once and preserves double L',async()=>{
+  let t=0,calls=0;
+  const a=load(()=>t);
+  Object.assign(a.state,{recognitionMode:'LETTERS',onnxShape:[1,6,129],onnxLabels:['_','L'],
+    onnxSession:{inputNames:['x'],outputNames:['y'],run:async({x})=>{
+      assert.equal(x.data.length,774);
+      const ids=[0,1,1,0,1,1,1,1,1,1].slice(calls,calls+6);
+      calls++;
+      return {y:{dims:[1,6,2],data:ids.flatMap(id=>id?[0,15]:[15,0])}};
+    }}});
+  for(t=0;t<=450;t+=50){
+    await a.onHolisticResults(R);
+    if(t<=250)assert.equal(a.state.glossTokens.length,0);
+  }
+  assert.equal(calls,5);
+  assert.equal(a.state.glossTokens[0]?.text,'LL');
+});
+test('optional prefix trie softly ranks built-in and personal words without forcing OOV',()=>{
+  const a=load();
+  a.state.customDictionary.add('ZEBRA');
+  const trie=a.lexiconTrie([...a.BASE_DICTIONARY,...a.state.customDictionary]);
+  assert.ok(a.prefixBonus('HE',trie)>0);
+  assert.ok(a.prefixBonus('HI ZE',trie)>0);
+  const decode=(row,lex)=>a.ctcPrefixBeamDecode([row],['_','X','Z'],{trie:lex})[0].text;
+  assert.equal(decode([-8,0,-.2]),'X');
+  assert.equal(decode([-8,0,-.2],trie),'Z');
+  assert.equal(decode([-8,0,-4],trie),'X');
+});
+
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import os from 'node:os';
+import path from 'node:path';
+const root=fileURLToPath(new URL('../',import.meta.url));
+function python(args,input=''){
+  const run=spawnSync('python3',args,{input,cwd:root,encoding:'utf8',timeout:120000});
+  assert.equal(run.status,0,run.error?.message||run.stderr);
+  return run.stdout;
+}
+function hasPython(modules){
+  return spawnSync('python3',['-c','import importlib.util as u;assert all(u.find_spec(x) for x in '+JSON.stringify(modules)+')']).status===0;
+}
+test('Python and browser agree on 20 Hz left-hand position, delta and palm channels',t=>{
+  if(!hasPython(['numpy']))return t.skip('Python NumPy unavailable');
+  const a=load(),ms=[0,45,100,150];
+  const hands=ms.map(time=>hand().map((p,i)=>({...p,z:i*i*.0002,x:p.x+time*i*.00002})));
+  const stream=hands.map((h,i)=>({ms:ms[i],hand:a.canonicalizeFingerspellingHand(h,'L')}));
+  const js=a.handFeatures129(a.resampleSequence(stream,4,63,'hand'));
+  const py=JSON.parse(python(['-c',`
+import json,sys
+from training.train_fingerspelling_ctc import features
+ms,hands=json.load(sys.stdin)
+print(json.dumps(features(ms,hands,"L").flatten().tolist()))
+try: features([0,45,200,250],hands,"L")
+except ValueError: pass
+else: raise AssertionError("gap accepted")
+`],JSON.stringify([ms,hands.map(h=>h.map(p=>[p.x,p.y,p.z]))])));
+  assert.equal(py.length,js.length);
+  assert.ok(py.every((v,i)=>Math.abs(v-js[i])<1e-5));
+});
+test('FSboard manifest rejects signer leakage and accounts for exclusions before held-out CER',t=>{
+  if(!hasPython(['numpy']))return t.skip('Python NumPy unavailable');
+  python(['-c',`
+from training.train_fingerspelling_ctc import *
+import tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    base=Path(tmp)
+    csvfile=base/'input.csv'
+    rows='split,signer,hand,path,text\\ntrain,A,L,1.mp4,AB\\nval,B,R,2.mp4,CD\\ntest,C,L,3.mp4,LL\\ntest,C,L,4.mp4,A2\\n'
+    csvfile.write_text(rows.replace('val,B','val,a'))
+    try: manifest(csvfile,allow_other=True)
+    except ValueError as e: assert 'leakage' in str(e)
+    else: raise AssertionError("signer leaked")
+    csvfile.write_text(rows)
+    prepare(csvfile,base/'out',lambda file,side:(np.arange(8)*50,np.ones((8,21,3))))
+    assert 'outside alphabet' in (base/'out/excluded.csv').read_text()
+    assert len(manifest(base/'out/data.csv')['test'])==1
+    assert edit_distance('HELLO','HELO')==1
+    assert greedy(np.eye(28)[[12,12,0,12]])==[12,12]
+`]);
+});
+test('synthetic Python training, validation temperature, float and quantized dynamic ONNX and test CER',t=>{
+  if(!hasPython(['numpy','torch','onnx','onnxruntime']))return t.skip('Install training dependencies for export test');
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'asl-ctc-'));
+  try{
+    python(['-c',`
+import numpy as np,sys
+from pathlib import Path
+d=Path(sys.argv[1])
+rng=np.random.default_rng(72)
+with open(d/'data.csv','w') as f:
+ print('split,signer,hand,path,text',file=f)
+ for i,split in enumerate(['train','train','train','val','test','test']):
+  np.savez(d/f'{i}.npz',ms=np.arange(32+i*4)*40.,xyz=rng.uniform(.1,.7,(32+i*4,21,3)))
+  print(split,i,'L' if i%2 else 'R',f'{i}.npz',['HELLO','AB','BA','GO','LL','A B'][i],sep=',',file=f)
+`,tmp]);
+    python(['training/train_fingerspelling_ctc.py',path.join(tmp,'data.csv'),'--out',tmp,'--epochs','1','--batch','2']);
+    const read=name=>JSON.parse(fs.readFileSync(path.join(tmp,name),'utf8'));
+    assert.equal(read('labels.json').join(''),'_ABCDEFGHIJKLMNOPQRSTUVWXYZ ');
+    const report=read('metrics.json');
+    assert.equal(Math.min(...Object.values(report.validation_ctc_sum)),
+      Object.entries(report.validation_ctc_sum).find(([temp])=>+temp===report.temperature)[1]);
+    for(const file of ['ctc.onnx','ctc.int8.onnx']){
+      const result=report.held_out[file];
+      assert.equal(result.characters,5);
+      assert.equal(result.greedy_cer,result.edits/5);
+    }
+  }finally{fs.rmSync(tmp,{recursive:true,force:true});}
 });
