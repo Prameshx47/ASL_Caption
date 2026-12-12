@@ -1,6 +1,16 @@
-# ASL Live Caption Studio v5.0
+# ASL Live Caption Studio v6.0
 
 Experimental sign recognition and video review. This project is independent of Google DeepMind. It produces candidate labels, not reliable sentence translations. The browser downloads dependencies online and processes clips on device.
+
+## v6 tracking and tests
+
+Run `node --test tests/v6-regression.test.mjs`. Live and recorded paths share the same tracker. Camera training requires observed hands. Facial cues use a rolling baseline and 750 ms motion history. They are experimental, not proof of grammatical meaning.
+
+- Legacy classifiers use float32 [1,24,64]. V6 uses [1,T,161], T from 4 to 256, with full windows. Train using the same sampling rate as inference.
+- Upper body slots 0–26 use pose points 0,11,12,13,14,15,16,23,24 centered on the shoulders. Left and right hands use wrist-relative XYZ in 27–89 and 90–152, respectively. All distances scale by shoulder width (fallback 0.25).
+- Masks 153–154 indicate missing (0), interpolated (0.5), or observed (1). Slots 155–160 contain brow raise, brow furrow, head shake, head nod, mouth opening ratio and face presence. These are geometric cues, not blendshapes.
+- Only interpolate wrist-relative hand shape between same-side observations at most 150 ms apart. No inferred frame contributes to observed counts or saved training examples. At 6 and 12 fps even one missed sample exceeds the limit. Choose 24 fps for gap repair.
+- A replay of one 30 fps clip produced 191 observed frames and 11 additional estimated frames out of 227. No verified translation score. Test on independent signers before drawing conclusions.
 
 ## Video lab
 
@@ -25,11 +35,11 @@ Experimental sign recognition and video review. This project is independent of G
    - Tracks both hands, upper-body pose anchors (`Forehead`, `Chin`, `Chest`, `Neutral`), and facial Non-Manual Markers (eyebrow raise `[?]`, brow furrow, headshake `[NEG]`, head nod).
    - Includes a **Mobile Lite / High Detail** complexity toggle and frame concurrency lock optimized for iPhone Safari.
 2. **Temporal Motion AI (DTW + TensorFlow.js + ONNX):**
-   - **Built-in ASL Lexicon:** Full ASL fingerspelling alphabet (`A–Z`, including dynamic motion `J` & `Z`), numbers (`0–9`), single-hand signs, and two-hand relational signs (`MORE`, `WORK`, `FRIEND`, `MEET`, `DIFFERENT`, `WITH`, `ALL DONE`).
+   - **Built-in rules:** A B D F I J L O S U V W Y Z, digits 0 1 2 5 6 9, selected one-handed signs and MORE, WORK, HELP, MEET. Results need review.
    - **Multi-Take Motion Sequence Recorder:** Record full 24-frame movement clips across varied angles and signing speeds, saved locally in `IndexedDB`.
    - **Banded Dynamic Time Warping (DTW):** Speed-tolerant motion matching across your recorded takes.
    - **In-Browser TensorFlow.js 1D-CNN:** Train a custom neural sequence classifier directly on your personal takes.
-   - **External `.onnx` Model Loader:** Import custom PyTorch/ONNX models (`[1, 24, 64]` `float32` input tensor) trained on datasets like WLASL or ASL Citizen.
+   - **External classifier:** Select the matching input layout before importing ONNX weights. A zero-input trial checks compatibility with the selected shape and expects a single [1, classes] logits output. No trained weights are bundled.
 3. **Anti-Spam & Precision Safeguards:**
    - **Release-Locked Finite State Machine (`IDLE → DETECTING → COMMITTED → WAIT_FOR_RELEASE`):** Prevents held signs from repeating uncontrollably.
    - **Parallel 1-Hand & 2-Hand Auto Mode:** Evaluates dominant-hand and two-hand signs simultaneously with context-aware disambiguation (`V/2`, `W/6`, `F/OK`).
