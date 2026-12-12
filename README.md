@@ -1,6 +1,14 @@
-# ASL Live Caption Studio v7.2
+# ASL Live Caption Studio v7.3
 
 Experimental ASL candidate recognition for a live camera or a local video. Inspect the read-only raw gloss and review the English draft for errors. English output uses phrase rules. No trained ASL, fingerspelling or translation weights are bundled.
+
+## v7.3 gloss and expressions
+
+- Type any word, name or phrase and press Add gloss. The transcript has no fixed word count. Open Word bank to search by category or tap a word. The initial 811 entries are writing aids. They do not represent 811 camera-trained signs. Personal dictionary additions stay in this browser.
+- Tap A–Z to spell words, including repeats. Use Space to finish a word or Delete letter to correct it. Choose Letters for experimental A–Z camera suggestions and alphabet practice. J and Z rely on motion. Hand angle, depth and occlusion can make similar letters hard to distinguish. A loaded CTC model takes priority in Letters mode.
+- In Auto, MOTHER, FATHER, THINK, EAT and WATER use experimental face-relative cues. Review before accepting. Choose Train typed word for custom signs, then My signs to match recorded examples without built-in candidates. Training labels retain the existing 40-character file format.
+- The camera estimates brow position, eye aperture, mouth opening or rounding and head movement. These observations can be wrong, especially during blinks or changes of angle. Video Lab includes per-frame cues in its local review export. Cues are kept separate from English translation and do not determine intent or emotion.
+- Open Facial expressions & mouth gestures to tag upcoming signs or replace annotations across a numbered range. Counts include punctuation and treat one fingerspelled word as one entry. Reset selection before replacing to clear a range. Copy with expressions preserves cues. Cheeks, gaze and MM, CHA and TH require manual annotation.
 
 ## Run and verify
 
