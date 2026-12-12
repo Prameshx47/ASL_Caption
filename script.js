@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v7.2 — Mobile & iOS Safari Engine
+   ASL Live Caption Studio v7.3 — Mobile & iOS Safari Engine
    - MediaPipe Holistic (Face, Upper-Body Pose, & Dual Hands)
    - 24-Frame x 64-Float Temporal Motion Sequences (DTW + TF.js 1D-CNN + ONNX)
    - Release-Locked Finite State Machine (IDLE -> DETECTING -> COMMITTED -> WAIT_FOR_RELEASE)
@@ -412,6 +412,161 @@
     "LIKE", "HAVE", "KNOW", "THINK", "LEARN", "SIGN", "LANGUAGE", "ENGLISH"
   ];
 
+  const LETTERS='ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const groups={
+    'Everyday':"HELLO HI GOODBYE BYE PLEASE THANK-YOU WELCOME SORRY EXCUSE-ME YES NO OK GOOD BAD FINE GREAT NICE WONDERFUL AMAZING AWESOME BEST BETTER WORSE SAME DIFFERENT RIGHT WRONG TRUE FALSE READY REALLY MAYBE SURE OF-COURSE EASY HARD NEW OLD BIG SMALL LONG SHORT FAST SLOW HOT COLD CLEAN DIRTY OPEN CLOSE START FINISH DONE MORE LESS ENOUGH ALL NONE TOGETHER ALONE AGAIN NEXT FIRST LAST IMPORTANT BEAUTIFUL FAVORITE FREE BUSY FUN FUNNY LUCKY CAREFUL SAFE DANGER",
+    'Questions':"WHO WHAT WHEN WHERE WHY HOW WHICH WHOSE HOW-MANY HOW-MUCH HOW-LONG HOW-OFTEN WHAT-TIME WHAT-FOR HOW-OLD HAPPEN MEAN EXPLAIN SHOW TELL ASK ANSWER QUESTION EXAMPLE UNDERSTAND DON'T-UNDERSTAND KNOW DON'T-KNOW CONFUSED CLEAR REPEAT SLOW-DOWN SPELL NAME TRUE REALLY CAN CAN'T WILL WON'T HAVE DON'T-HAVE WANT DON'T-WANT NEED SHOULD MUST NOT NEVER IF BECAUSE BUT AND OR WITH WITHOUT FOR ABOUT FROM TO IN ON AT BEFORE AFTER DURING UNTIL SINCE HERE THERE THIS THAT THESE THOSE",
+    'Deaf life':"DEAF HEARING HARD-OF-HEARING ASL SIGN SIGN-LANGUAGE FINGERSPELL ALPHABET GLOSS LANGUAGE ENGLISH NEPALI INTERPRETER INTERPRET CAPTION CAPTIONS TRANSCRIPT ACCESS ACCESSIBLE ACCESSIBILITY ACCOMMODATION COMMUNITY CULTURE IDENTITY HISTORY STORY POETRY THEATRE ART VISUAL COMMUNICATION COMMUNICATE TEXT TYPE WRITE READ CHAT MESSAGE VIDEO VIDEO-CALL VIDEOPHONE RELAY ZOOM CAMERA LIGHT DARK FACE EYES EYEBROWS MOUTH EXPRESSION HANDS BODY LOOK WATCH SEE ATTENTION WAVE TOUCH TURN WAIT PAUSE STOP START FAST SLOW CLEAR UNDERSTAND LEARN TEACH PRACTICE HELP SUPPORT RESPECT",
+    'People':"I ME MY MINE MYSELF YOU YOUR YOURSELF HE SHE THEY THEM THEIR HIS HER WE US OUR EVERYONE SOMEONE NOBODY PERSON PEOPLE MAN WOMAN CHILD CHILDREN BABY BOY GIRL ADULT FAMILY MOM MOTHER DAD FATHER PARENTS BROTHER SISTER SON DAUGHTER GRANDMA GRANDPA AUNT UNCLE COUSIN NIECE NEPHEW HUSBAND WIFE MARRIED SINGLE DIVORCED FRIEND BEST-FRIEND GIRLFRIEND BOYFRIEND PARTNER ROOMMATE NEIGHBOR TEAM TEACHER STUDENT BOSS MANAGER DOCTOR NURSE INTERPRETER CUSTOMER GUEST",
+    'Feelings':"HAPPY SAD ANGRY EXCITED TIRED SLEEPY SICK FINE OK WORRIED NERVOUS SCARED AFRAID SHY PROUD SURPRISED EMBARRASSED FRUSTRATED UPSET BORED LONELY STRESSED CALM RELIEVED INTERESTED CURIOUS CONFUSED COMFORTABLE UNCOMFORTABLE HUNGRY THIRSTY FEEL LOVE I-LOVE-YOU LIKE DON'T-LIKE HATE MISS HOPE WISH DREAM TRUST BELIEVE CARE ENJOY SMILE LAUGH CRY THINK REMEMBER FORGET UNDERSTAND AGREE DISAGREE",
+    'Actions':"GO COME ARRIVE LEAVE STAY LIVE MOVE WALK RUN DRIVE RIDE FLY TRAVEL VISIT MEET SIT STAND SLEEP WAKE-UP REST EAT DRINK COOK WASH CLEAN SHOWER SHOP BUY SELL PAY GIVE TAKE BRING SEND GET RECEIVE FIND LOSE KEEP PUT PICK-UP DROP MAKE BUILD CREATE FIX CHANGE CHOOSE TRY WORK PLAY SWIM DANCE DRAW PAINT READ WRITE STUDY LEARN TEACH SHARE HELP SHOW EXPLAIN LISTEN WATCH LOOK SEE HEAR TALK CALL TEXT TELL ASK ANSWER PLAN CANCEL CHECK FINISH WAIT SEARCH USE OPEN CLOSE TURN WIN LOSE START CONTINUE DECIDE SAVE DOWNLOAD UPLOAD PRINT SEND COPY PASTE DELETE",
+    'Time':"NOW TODAY YESTERDAY TOMORROW TONIGHT MORNING AFTERNOON EVENING NIGHT NOON MIDNIGHT EARLY LATE SOON LATER RECENTLY PAST PRESENT FUTURE ALREADY STILL YET ALWAYS OFTEN SOMETIMES NEVER EVERY-DAY AGAIN ONCE TWICE SECOND MINUTE HOUR DAY WEEK WEEKEND MONTH YEAR TIME DATE CALENDAR SCHEDULE APPOINTMENT BIRTHDAY HOLIDAY VACATION BREAK SPRING SUMMER FALL WINTER MONDAY TUESDAY WEDNESDAY THURSDAY FRIDAY SATURDAY SUNDAY JANUARY FEBRUARY MARCH APRIL MAY JUNE JULY AUGUST SEPTEMBER OCTOBER NOVEMBER DECEMBER",
+    'School':"SCHOOL COLLEGE UNIVERSITY RIT NTID CAMPUS CLASS CLASSROOM COURSE LECTURE PROFESSOR TEACHER STUDENT ADVISOR TUTOR MAJOR MINOR DEGREE GRADUATE GRADUATION SEMESTER REGISTER WAITLIST HOMEWORK ASSIGNMENT PROJECT GROUP PRESENTATION QUIZ TEST EXAM FINAL STUDY PRACTICE REVIEW GRADE PASS FAIL LATE DEADLINE DUE BOOK PAPER PEN PENCIL NOTES COMPUTER LAPTOP INTERNET LIBRARY LAB OFFICE DINING DORM APARTMENT HOUSING ROOM RENT CLUB EVENT MEETING MATH SCIENCE BUSINESS FINANCE ACCOUNTING ECONOMICS STATISTICS MANAGEMENT MIS DATA ANALYSIS PROGRAMMING EXCEL SQL PYTHON",
+    'Work':"WORK JOB CAREER INTERNSHIP CO-OP APPLY APPLICATION RESUME INTERVIEW OFFER HIRE SALARY PAY MONEY DOLLAR PRICE COST CHEAP EXPENSIVE FREE BUDGET BANK CARD CASH CREDIT DEBIT TAX BILL SAVE SPEND BALANCE ACCOUNT BUSINESS COMPANY OFFICE TEAM PROJECT TASK PLAN MEETING REPORT EMAIL MESSAGE PHONE WEBSITE PASSWORD LINK FILE FOLDER DOCUMENT SPREADSHEET CHART GRAPH DATA DATABASE SYSTEM SOFTWARE TECHNOLOGY AI MODEL TRAIN ERROR PROBLEM SOLUTION IDEA GOAL EXPERIENCE SKILL AVAILABLE",
+    'Food':"FOOD BREAKFAST LUNCH DINNER SNACK EAT DRINK WATER COFFEE TEA MILK JUICE SODA BREAD BUTTER EGG CHEESE RICE NOODLES SOUP SALAD VEGETABLE FRUIT APPLE BANANA ORANGE GRAPE POTATO MEAT CHICKEN BEEF PORK FISH PIZZA SANDWICH BURGER FRIES CAKE COOKIE ICE-CREAM CHOCOLATE SUGAR SALT PEPPER SWEET SOUR SPICY DELICIOUS HUNGRY THIRSTY FULL ALLERGY MENU ORDER RESTAURANT STORE GROCERY KITCHEN REFRIGERATOR TABLE PLATE CUP FORK SPOON",
+    'Places':"HOME HOUSE ROOM BATHROOM BEDROOM KITCHEN DOOR WINDOW CHAIR BED OUTSIDE INSIDE CITY TOWN COUNTRY CANADA AMERICA NEPAL TORONTO ROCHESTER NEW-YORK STORE MALL BANK PARK CHURCH MOSQUE TEMPLE HOSPITAL CLINIC PHARMACY GYM POOL SCHOOL LIBRARY AIRPORT HOTEL BUS TRAIN CAR TAXI BIKE PLANE ROAD STREET PARKING TICKET MAP ADDRESS LEFT RIGHT STRAIGHT NEAR FAR BACK FRONT UP DOWN NORTH SOUTH EAST WEST WEATHER SUN RAIN SNOW WIND CLOUD STORM UMBRELLA",
+    'Health':"HELP EMERGENCY SAFE DANGER STOP WAIT PLEASE CALL POLICE FIRE AMBULANCE HOSPITAL DOCTOR NURSE MEDICINE ALLERGY PAIN HURT SICK FEVER COUGH HEADACHE DIZZY TIRED HEALTH BETTER WORSE BREATHE FALL ACCIDENT HEAD FACE EYE EAR NOSE MOUTH TEETH THROAT NECK SHOULDER ARM HAND FINGER CHEST HEART STOMACH BACK LEG FOOT KNEE BODY",
+    'Numbers & colors':"ZERO ONE TWO THREE FOUR FIVE SIX SEVEN EIGHT NINE TEN ELEVEN TWELVE THIRTEEN FOURTEEN FIFTEEN SIXTEEN SEVENTEEN EIGHTEEN NINETEEN TWENTY THIRTY FORTY FIFTY SIXTY SEVENTY EIGHTY NINETY HUNDRED THOUSAND MILLION COLOR BLACK WHITE RED BLUE GREEN YELLOW ORANGE PURPLE PINK BROWN GRAY GOLD SILVER"
+  };
+  const bank=Object.fromEntries(Object.entries(groups).map(([name,list])=>[name,list.split(' ')]));
+  const vocabulary=[...new Set([...Object.values(bank).flat(),...BASE_DICTIONARY,'THANK YOU','I LOVE YOU'])];
+  BASE_DICTIONARY.push(...vocabulary.filter(w=>/^[A-Z]+$/.test(w)&&!BASE_DICTIONARY.includes(w)));
+  const cueNames={browRaise:'Brows raised',browFurrow:'Brows lowered',headShake:'Head shake',
+    headNod:'Head nod',mouthOpen:'Mouth open',lipRound:'Lips rounded',eyeWide:'Eyes wide',
+    squint:'Eyes narrowed',puffed:'Cheeks puffed',gaze:'Gaze shift',mm:'Mouth MM',cha:'Mouth CHA',th:'Mouth TH'};
+  const cuesOf=n=>Object.keys(cueNames).filter(key=>n[key]);
+  const mergeCues=(...lists)=>[...new Set(lists.flat())];
+  const manualCues=new Set();
+  function currentCues(){return mergeCues(cuesOf(state.nmm),[...manualCues]);}
+
+  function measureFace(face,n){
+    const pair=(a,b)=>face?.[a]&&face[b]?dist3(face[a],face[b]):null;
+    const mouth=pair(13,14),width=pair(61,291);
+    n.mouthOpen=!!(width && mouth/width>.32);
+    n.lipRound=!!(width && mouth/width>.63 && width<.72*pair(33,263));
+    const eyes=[[159,145,33,133],[386,374,362,263]].map(([a,b,c,d])=>{
+      const w=pair(c,d),gap=pair(a,b);
+      return w && gap!=null ? gap/w : null;
+    });
+    const ratio=eyes.every(v=>v!=null)?(eyes[0]+eyes[1])/2:null;
+    n.eyeWide=ratio!=null && ratio>.41;
+    n.squint=ratio!=null && ratio<.15;
+    n.faceVisible=!!(face?.[10]&&face[1]&&face[152]);
+  }
+
+  function expressionText(tokens){
+    const runs=[];
+    for(const t of tokens){
+      const cue=(t.cues||[]).map(k=>cueNames[k]).join(' + ');
+      const previous=runs.at(-1);
+      if(previous && previous.cue===cue)previous.words.push(t.text);
+      else runs.push({cue,words:[t.text]});
+    }
+    return runs.map(({cue,words})=>cue?'['+cue+'] ('+words.join(' ')+')':words.join(' ')).join(' ').replace(/\s+([.?!])/g,'$1');
+  }
+
+  function addGloss(text){
+    const words=text.trim().toUpperCase().split(/\s+/).filter(Boolean);
+    if(!words.length)return;
+    pushUndoSnapshot();
+    for(const word of words)state.glossTokens.push({text:word,isSpelled:false,cues:currentCues()});
+    renderTranscripts();
+  }
+
+  function editCueRange(start,end,cues){
+    if(!Number.isInteger(start)||!Number.isInteger(end)||start<1||start>end||end>state.glossTokens.length)
+      return showToast('Choose a valid range of gloss entries.');
+    pushUndoSnapshot();
+    for(let i=start-1;i<end;i++)state.glossTokens[i].cues=[...cues];
+    renderCueTrack();
+  }
+
+  function renderCueTrack(){
+    const tokens=state.glossTokens;
+    ui('glossCount').textContent=tokens.length+' entries';
+    ui('cueTrack').textContent=tokens.some(t=>t.cues?.length)?expressionText(tokens):'Expressions will appear here with the gloss.';
+    ui('cueTrack').scrollTop=ui('cueTrack').scrollHeight;
+    for(const id of ['cueFrom','cueTo'])ui(id).max=tokens.length;
+    ui('cueFrom').value=ui('cueTo').value=tokens.length||1;
+  }
+
+  function bankWords(category,query){
+    const personal=[...state.customDictionary,...Object.keys(state.customSigns)];
+    const list=category==='Personal'?personal:bank[category]||[...vocabulary,...personal];
+    return [...new Set(list)].filter(w=>w.includes(query.trim().toUpperCase()));
+  }
+  function renderBank(){
+    const result=bankWords(ui('wordGroup').value,ui('glossInput').value);
+    ui('wordCount').textContent=result.length+' matches';
+    const list=ui('wordList');
+    list.replaceChildren();
+    let offset=0;
+    function page(){
+      for(const word of result.slice(offset,offset+36)){
+        const b=document.createElement('button');
+        b.type='button';b.textContent=word;
+        b.onclick=()=>{addGloss(word);ui('glossInput').value='';renderBank();};
+        list.append(b);
+      }
+      offset+=36;
+      ui('moreWords').hidden=offset>=result.length;
+    }
+    ui('moreWords').onclick=page;
+    page();
+  }
+
+  let glossReady=false;
+  function setupGloss(){
+    glossReady=true;
+    for(const name of [...Object.keys(bank),'Personal'])ui('wordGroup').add(new Option(name,name));
+    for(const ch of LETTERS){
+      const b=document.createElement('button');
+      b.textContent=ch;b.type='button';
+      b.onclick=()=>commitSignToken(ch,'LETTER');
+      ui('letterKeys').append(b);
+    }
+    for(const [key,name] of Object.entries(cueNames)){
+      const b=document.createElement('button');
+      b.type='button';b.textContent=name;b.setAttribute('aria-pressed','false');
+      b.onclick=()=>{
+        if(manualCues.has(key))manualCues.delete(key);else manualCues.add(key);
+        b.setAttribute('aria-pressed',String(manualCues.has(key)));
+        ui('cueStatus').textContent=manualCues.size?'Adding '+[...manualCues].map(k=>cueNames[k]).join(', '):'Camera cues only';
+      };
+      ui('cueChoices').append(b);
+    }
+    ui('resetCues').onclick=()=>{
+      for(const b of ui('cueChoices').querySelectorAll('[aria-pressed="true"]'))b.click();
+    };
+    ui('applyCues').onclick=()=>editCueRange(ui('cueFrom').valueAsNumber,ui('cueTo').valueAsNumber,manualCues);
+    ui('copyGloss').onclick=async()=>{
+      try{await navigator.clipboard.writeText(expressionText(state.glossTokens));showToast('Copied gloss with expressions');}
+      catch{showToast('Select the gloss or expression line to copy it.');}
+    };
+    const input=ui('glossInput');
+    input.oninput=renderBank;
+    ui('wordGroup').onchange=renderBank;
+    ui('glossForm').onsubmit=e=>{e.preventDefault();addGloss(input.value);input.value='';renderBank();};
+    ui('trainWord').onclick=()=>{
+      const word=input.value.trim().toUpperCase();
+      if(!validTrainingLabel(word))return showToast('Enter one training label, up to 40 characters.');
+      document.querySelector('[data-tab="tabTrainer"]').click();
+      el.customSignInput.value=word;
+      el.customSignInput.focus();
+    };
+    ui('letterSpace').onclick=()=>{insertWordBoundary();renderTranscripts();};
+    ui('letterDelete').onclick=()=>{
+      const last=state.glossTokens.at(-1);
+      if(!last?.isSpelled)return;
+      pushUndoSnapshot();
+      last.text=last.text.slice(0,-1);
+      if(!last.text)state.glossTokens.pop();
+      renderTranscripts();
+    };
+    renderBank();
+    renderCueTrack();
+  }
+
   // DOM References
   const el = {
     insecureBanner: document.getElementById("insecureBanner"),
@@ -532,6 +687,7 @@
       }
       libraryRevision++;
       renderSavedSignsList();
+    if(glossReady)renderBank();
     } catch (err) {
       console.warn("IndexedDB load fallback:", err);
     }
@@ -541,6 +697,7 @@
     libraryRevision++;
     state.customSigns[signObj.label] = signObj;
     renderSavedSignsList();
+    if(glossReady)renderBank();
     try {
       const db = await openDB();
       const tx = db.transaction(DB_STORE, "readwrite");
@@ -554,6 +711,7 @@
     libraryRevision++;
     delete state.customSigns[label];
     renderSavedSignsList();
+    if(glossReady)renderBank();
     try {
       const db = await openDB();
       const tx = db.transaction(DB_STORE, "readwrite");
@@ -607,6 +765,7 @@
     retireTracker();
     state.wasDual=false;
     ui('ranking').textContent='';
+    ui('faceCues').textContent='Camera expressions · waiting for face';
     Object.assign(state,{observedAt:null,dropout:false,neutralSince:null,missingSince:null,
       lastHandSeenTime:0,candidateStartTime:0,v6Buffer:[],frameBuffer:[],indexTrail:[],pinkyTrail:[],side:null,
       candidateLabel:null,lockedLabel:null,isRecordingTake:false,recordedFrames:[],
@@ -1014,7 +1173,8 @@
     feat[62] = bodyZone === "Chin" ? 1 : 0;
     feat[63] = bodyZone === "Chest" ? 1 : 0;
 
-    return { feat, domHand, secHand, handCount, bodyZone };
+    measureFace(face,state.nmm);
+    return { feat, domHand, secHand, handCount, bodyZone, face };
   }
 
   function detectOscillation(arr, threshold) {
@@ -1042,6 +1202,65 @@
     const wrist = hand[0];
     return dist3(hand[tipIdx], wrist) > dist3(hand[pipIdx], wrist) * 1.12 &&
            dist3(hand[tipIdx], wrist) > dist3(hand[mcpIdx], wrist) * 1.25;
+  }
+
+  // Experimental isolated-letter proposals. Project the thumb on the knuckle row
+  // to keep the same finger order for either hand.
+  function alphabetProposal(h,indexTrail,pinkyTrail){
+    if(!h || h.length!==21)return null;
+    const scale=Math.max(.04,dist3(h[0],h[9]));
+    const d=(a,b)=>dist3(h[a],h[b])/scale;
+    const [i,m,r,p]=[8,12,16,20].map(t=>d(t,t-3)>.59 && d(t,0)>d(t-2,0)*1.06);
+    const dx=(h[8].x-h[5].x)/scale,dy=(h[8].y-h[5].y)/scale;
+    const horizontal=Math.abs(dx)>.5 && Math.abs(dx)>1.5*Math.abs(dy);
+    const row=[h[17].x-h[5].x,h[17].y-h[5].y];
+    const project=k=>((h[k].x-h[5].x)*row[0]+(h[k].y-h[5].y)*row[1])/
+      Math.max(.00001,row[0]**2+row[1]**2);
+    const thumb=project(4),out=d(4,5)>.67 && (thumb<-.12 || Math.abs(row[0])<scale*.24);
+    if(i&&!m&&!r&&!p && detectZTrajectory(indexTrail))return 'Z';
+    if(!i&&!m&&!r&&p && detectJTrajectory(pinkyTrail))return 'J';
+    if(m&&r&&p && d(4,8)<.34)return 'F';
+    if(i&&m&&r&&p)return 'B';
+    if(i&&m&&r&&!p)return 'W';
+    if(!i&&!m&&!r&&p)return out?'Y':'I';
+    if(i&&m&&!r&&!p){
+      if(dy>.42 || (h[12].y-h[9].y)/scale>.6)return 'P';
+      if(horizontal)return 'H';
+      if(project(8)>project(12)+.03)return 'R';
+      if(d(4,6)<.46 && d(4,10)<.55 && d(8,12)>.35)return 'K';
+      return d(8,12)>.36?'V':'U';
+    }
+    if(i&&!m&&!r&&!p){
+      if(dy>.46)return 'Q';
+      if(horizontal)return 'G';
+      return out?'L':'D';
+    }
+    if(i||m||r||p)return null;
+    if(d(6,0)>1.26 && d(8,0)<d(6,0)-.12 && d(8,5)>.26)return 'X';
+    if(d(4,8)<.32 && d(8,5)>.32)return 'O';
+    if(d(4,8)>.45 && d(8,5)>.37 && d(12,9)>.32 && d(6,0)>1.12)return 'C';
+    if(h[4].z<=h[6].z && [8,12,16].every(t=>d(t,4)<.53) && d(8,5)<.36)return 'E';
+    if(out||thumb<-.08)return 'A';
+    if(h[4].z>h[6].z && thumb>.02 && thumb<1.05)
+      return thumb<.33?'T':thumb<.66?'N':'M';
+    return 'S';
+  }
+
+  function anchoredWord(h,face){
+    if(!h||!face?.[10]||!face[152])return null;
+    const size=dist3(face[10],face[152]);
+    if(size<.05)return null;
+    const near=(tip,k,limit)=>face[k] && Math.hypot(h[tip].x-face[k].x,h[tip].y-face[k].y)<limit*size;
+    const [i,m,r,p]=[8,12,16,20].map(t=>fingerExtended(h,t,t-2,t-3));
+    const palm=Math.max(.04,dist3(h[0],h[9]));
+    if(i&&m&&r&&p && dist3(h[8],h[20])>palm*.9){
+      if(near(4,152,.22))return 'MOTHER';
+      if(near(4,10,.24))return 'FATHER';
+    }
+    if(i&&m&&r&&!p && near(8,152,.24))return 'WATER';
+    if(i&&!m&&!r&&!p && near(8,10,.33))return 'THINK';
+    if(near(8,13,.16) && [4,12,16,20].every(t=>dist3(h[8],h[t])<palm*.42))return 'EAT';
+    return null;
   }
 
   function classifyHeuristicASL(domHand, secHand, bodyZone) {
@@ -1235,6 +1454,14 @@
     const dims=state.onnxShape;
     const ctc=isCTC(dims[2]) && state.recognitionMode==='LETTERS' && state.onnxSession;
     let candidates=classifyHeuristicASL(holisticOut.domHand,holisticOut.secHand,holisticOut.bodyZone);
+    if(state.recognitionMode==='LETTERS' && !ctc){
+      const label=alphabetProposal(holisticOut.domHand,state.indexTrail,state.pinkyTrail);
+      candidates=label?[{label,type:'LETTER',score:'EMNTR'.includes(label) ? .79 : .89,source:'Experimental A–Z'}]:[];
+    } else if(state.recognitionMode==='AUTO'){
+      const label=anchoredWord(holisticOut.domHand,holisticOut.face);
+      if(label)candidates=[{label,type:'SIGN',score:.78,source:'Review · face location'}];
+    }
+    if(state.recognitionMode==='PERSONAL')candidates=[];
     const flatSeq=resampleSequence(state.frameBuffer);
     if(flatSeq && !ctc){
       const dtwMatches=await templateMatches(flatSeq,state.customSigns);
@@ -1264,7 +1491,7 @@
     }
     const active=activePose(holisticOut,state.frameBuffer);
     const session=state.onnxSession,labels=state.onnxLabels;
-    if(session && (ctc||!isCTC(dims[2]))){
+    if(state.recognitionMode!=='PERSONAL' && session && (ctc||!isCTC(dims[2]))){
       const [_,steps,width]=dims;
       const frames=width===161?state.v6Buffer:state.frameBuffer;
       const field=width===161?'f':ctc?'hand':'feat';
@@ -1346,7 +1573,7 @@
   }
 
   // ==========================================================================
-  return {detectJTrajectory,detectZTrajectory,computeSequenceDTW,track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer};
+  return {alphabetProposal,anchoredWord,detectJTrajectory,detectZTrajectory,computeSequenceDTW,track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer};
   }
   const {computeSequenceDTW,track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer}=makeEngine(state);
   // 5. Release-Locked Finite State Machine & Frame Pipeline
@@ -1386,6 +1613,8 @@
     el.nmmHead.textContent = `Head: ${headText}`;
     el.nmmHead.classList.toggle("active", state.nmm.headShake || state.nmm.headNod);
 
+    const detected=cuesOf(state.nmm);
+    ui('faceCues').textContent=state.nmm.faceVisible?(detected.map(k=>cueNames[k]).join(' · ')||'Face tracked'):'Face out of view';
     if(holisticOut.occluded){state.neutralSince=null;return;}
     // Custom Multi-Take Recording Capture
     if (state.isRecordingTake) {
@@ -1515,6 +1744,7 @@
 
     // Dwell Accumulation
     if (pred.label !== state.candidateLabel) {
+      state.dwellCues=currentCues();
       state.candidateLabel = pred.label;
       state.candidateStartTime = now;
       setFsmState("DETECTING");
@@ -1522,6 +1752,8 @@
       return;
     }
 
+    state.dwellCues=mergeCues(state.dwellCues||[],currentCues());
+    pred.cues=state.dwellCues;
     const heldMs = now - state.candidateStartTime;
     const progress = Math.min(100, (heldMs / state.dwellMs) * 100);
     el.holdProgressBar.style.width = `${progress}%`;
@@ -1594,17 +1826,17 @@
         kind: "uncertain",
         label: pred.label,
         alt: pred.runnerUp,
-        confidence: pred.confidence,
+        confidence: pred.confidence, cues:pred.cues||currentCues(),
         type: pred.type
       });
       showToast(`Low confidence (${Math.round(pred.confidence * 100)}%) — queued for approval`);
       return;
     }
 
-    commitSignToken(pred.label, pred.type);
+    commitSignToken(pred.label, pred.type,pred.cues);
   }
 
-  function commitSignToken(label, type = "SIGN") {
+  function commitSignToken(label, type = "SIGN",cues=currentCues()) {
     pushUndoSnapshot();
 
     const decorated = label;
@@ -1612,10 +1844,12 @@
     if ((type === "LETTER" || type === "NUMBER") &&
         state.glossTokens.length > 0 &&
         state.glossTokens[state.glossTokens.length - 1].isSpelled) {
-      state.glossTokens[state.glossTokens.length - 1].text += label;
+      const last=state.glossTokens.at(-1);
+      last.cues=mergeCues(last.cues||[],cues);
+      last.text+=label;
     } else {
       state.glossTokens.push({
-        text: decorated,
+        text: decorated, cues,
         isSpelled: type === "LETTER" || type === "NUMBER"
       });
     }
@@ -1679,7 +1913,7 @@
 
   function addReviewChip(item) {
     state.reviewQueue.push({ id: Date.now() + Math.random(), ...item });
-    if (state.reviewQueue.length > 5) state.reviewQueue.shift();
+    // Keep unreviewed items until approved or dismissed.
     renderReviewQueue();
   }
 
@@ -1715,7 +1949,7 @@
         const idx = state.reviewQueue.findIndex((x) => x.id === id);
         if (idx >= 0) {
           const item = state.reviewQueue.splice(idx, 1)[0];
-          commitSignToken(item.label, item.type || "SIGN");
+          commitSignToken(item.label, item.type || "SIGN",item.cues);
           renderReviewQueue();
         }
       });
@@ -1826,18 +2060,21 @@
   function renderTranscripts() {
     const glossStr = state.glossTokens.map((t) => t.text).join(" ").replace(/\s+([.?])/g, "$1");
     el.glossOutput.textContent = glossStr;
+    el.glossOutput.scrollTop=el.glossOutput.scrollHeight;
+    renderCueTrack();
     const english = translateGlossToEnglish(glossStr);
     el.englishOutput.value = english;
     el.convBigCaption.textContent = english || "Waiting for signs...";
-    el.convGlossSub.textContent = glossStr || "—";
+    el.convGlossSub.textContent = expressionText(state.glossTokens) || "—";
   }
 
   // ==========================================================================
   // 7. Multi-Take Motion Sequence Recording & Strict JSON Validation
   // ==========================================================================
+  function validTrainingLabel(word){return LABEL_REGEX.test(word);}
   function startRecordingTake() {
     const raw = el.customSignInput.value.trim().toUpperCase();
-    if (!LABEL_REGEX.test(raw)) {
+    if (!validTrainingLabel(raw)) {
       showToast("Enter a sign label first (e.g., COFFEE)");
       el.customSignInput.focus();
       return;
@@ -1934,19 +2171,27 @@
   // 8. Blind Practice Test & Confusion Matrix (Fix #2: Validated Accuracy)
   // ==========================================================================
   function getPracticePool() {
-    const builtIn = ["HELLO", "THANK YOU", "YES", "I LOVE YOU", "MORE", "WORK", "HELP", "L", "V", "Y"];
+    if(state.recognitionMode==='LETTERS')return [...LETTERS];
+    if(state.recognitionMode==='PERSONAL')return [...new Set([...Object.keys(state.customSigns),...state.tfLabels])];
+    const builtIn = ["MOTHER","FATHER","THINK","WATER","EAT","HELLO" , "THANK YOU", "YES", "I LOVE YOU", "MORE", "WORK", "HELP", "L", "V", "Y"];
     const custom = Object.keys(state.customSigns);
     return Array.from(new Set([...builtIn, ...custom]));
   }
 
   function nextPracticePrompt() {
     const pool = getPracticePool();
+    if(!pool.length){
+      state.practiceActive=false;
+      el.practiceFeedback.textContent='Record a sign in Motion Trainer first.';
+      return;
+    }
     state.practiceTarget = pool[Math.floor(Math.random() * pool.length)];
     el.practiceTargetWord.textContent = state.practiceTarget;
     el.practiceFeedback.textContent = "Sign this word to the camera (or click Simulate Match / Mark Missed).";
   }
 
   function startPracticeDrill() {
+    if(!getPracticePool().length)return showToast('Record a sign in Motion Trainer first.');
     state.practiceActive = true;
     el.btnSimPracticeHit.disabled = false;
     el.btnSkipPractice.disabled = false;
@@ -2344,6 +2589,8 @@
         btn.classList.add("active");
         state.spelling={};
         state.recognitionMode = btn.getAttribute("data-mode");
+        if(state.recognitionMode==='PERSONAL' && !getPracticePool().length)showToast('Record a sign in Motion Trainer first.');
+        if(state.practiceActive)nextPracticePrompt();
         showToast(`Mode: ${state.recognitionMode}`);
       });
     });
@@ -2425,6 +2672,7 @@
       state.frameBuffer.length=0;
       pushUndoSnapshot();
       state.glossTokens = [];
+      ui('resetCues').click();
       state.reviewQueue = [];
       renderTranscripts();
       renderReviewQueue();
@@ -2490,6 +2738,8 @@
       const w = el.customDictInput.value.trim().toUpperCase();
       if (!w) return;
       state.customDictionary.add(w);
+      try{localStorage.setItem('asl-personal-words',JSON.stringify([...state.customDictionary]));}catch{}
+      renderBank();
       if(state.lexicon)state.lexicon=lexiconTrie([...BASE_DICTIONARY,...state.customDictionary]);
       el.customDictInput.value = "";
       showToast(`Added "${w}" to personal dictionary`);
@@ -2498,7 +2748,7 @@
     // Full-Screen Conversation Mode
     el.btnConversationMode.addEventListener("click", () => {
       el.convBigCaption.textContent = el.englishOutput.value || "Waiting for signs...";
-      el.convGlossSub.textContent = el.glossOutput.textContent || "—";
+      el.convGlossSub.textContent = expressionText(state.glossTokens) || "—";
       el.conversationModal.classList.remove("hidden");
     });
     el.btnCloseConv.addEventListener("click", () => {
@@ -2521,7 +2771,7 @@
     return async (results,time) => {
       const input=engine.track(results,time*1000);
       const prediction=input.handCount&&!input.occluded?await engine.classifyWithModelsAndRules(input):null;
-      const row={time,hands:input.handCount,...prediction};
+      const row={time,hands:input.handCount,expressions:cuesOf(session.nmm),...prediction};
       const frame=input.frame;
       row.rawLeftObserved=frame.raw[0];
       row.rawRightObserved=frame.raw[1];
@@ -2813,6 +3063,11 @@
     el.insecureBanner.classList.remove("hidden");
   }
   el.btnComplexity.textContent = state.liteMode ? "Lite Mode" : "High Detail";
+  try{
+    const words=JSON.parse(localStorage.getItem('asl-personal-words')||'[]');
+    for(const word of words)if(typeof word==='string')state.customDictionary.add(word);
+  }catch{}
+  setupGloss();
   bindEvents();
   restorePersonal();
   loadCustomSignsFromDB();
