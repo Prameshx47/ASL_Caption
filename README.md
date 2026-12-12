@@ -1,4 +1,4 @@
-# ASL Live Caption Studio v7.1
+# ASL Live Caption Studio v7.2
 
 Experimental ASL candidate recognition for a live camera or a local video. Inspect the read-only raw gloss and review the English draft for errors. English output uses phrase rules. No trained ASL, fingerspelling or translation weights are bundled.
 
@@ -11,7 +11,16 @@ node --check script.js
 node --test tests/v6-regression.test.mjs tests/v7-regression.test.mjs
 ```
 
-The tests use synthetic timestamps, landmarks, mock browser APIs and model sessions. They execute the embedded worker code in a VM. They do not measure recognition quality, real browser performance or device compatibility.
+The tests use synthetic timestamps, landmarks, mock browser APIs and model sessions. They execute the embedded worker code in a VM. With the [training dependencies](training/README.md) installed, Node also launches Python to test feature parity, split enforcement, calibration and export with synthetic sequences. Python-dependent tests explicitly skip if dependencies are missing. Check the skip count. They do not measure recognition quality, real browser performance or device compatibility.
+
+## v7.2 fingerspelling
+
+1. Follow [the local training guide](training/README.md) or provide a compatible model. In Tab 3 select CTC [1,T,129] and start with 24 time steps. Load the ONNX file followed by its matching labels.json.
+2. Switch to Letters. The 129 features combine 63 hand coordinates, 63 deltas and the three components of a palm normal. The original 63-channel model option still accepts normalized positions alone.
+3. The live label previews the current beam. Local Agreement-2 aligns character spans using the CTC path and compares the shared prefix of successive overlapping windows. Only newly confirmed characters go to the transcript or review queue. A blank can separate two instances of the same letter. Practice and clip review keep the complete candidate. Letters that never appear in two accepted windows may be lost, especially at the ends. Timing errors can still cause omissions or repeats.
+4. Optional dictionary weighting is off by default. It gives a small ranking bonus to the current word when it matches a prefix in the built-in or personal trie. It does not exclude unfamiliar words. Keep it off for names or identifiers. Spelling suggestions at word boundaries remain separate.
+
+The v7.1.1 fixes preserve dwell when workers replace pending frames, compare beam log masses relative to their maximum, and let heuristic candidates survive an uncertain personal classifier. The absolute geometric score threshold still rejects weak CTC predictions. The pose gate uses fingertip-to-knuckle distances. Accepted margins from 0.15 up to 0.22 can show a close-alternative cue. Timed-out sends have a rejection handler and the local voice cache listens for changes.
 
 ## Camera and capture
 
@@ -31,6 +40,7 @@ Live and clip inputs use timestamped features and linear interpolation on a righ
 | Float32 [1,24,64] | [1,classes] logits | Legacy hand, location and facial features |
 | Float32 [1,T,161] | [1,classes] logits | Anatomical left and right channels |
 | Float32 [1,T,63] | [1,time,vocabulary] logits or log probabilities | CTC in Letters mode |
+| Float32 [1,T,129] | [1,T,28] logits for the supplied trainer | CTC position, delta and palm normal |
 
 For variable lengths choose 4–256 time steps. Supply one input and one output. Every successful model replacement clears all labels. Load a JSON string array in exact class order after loading the model. Output width and label count must agree. For CTC use a blank at index 0 and distinct single characters, for example `["_","A","B","L"," "]`. The 21 XYZ landmarks are wrist-relative, normalized by palm length and mirrored in X for the left hand. The prefix beam decoder merges holds and preserves blank-separated repeats. It examines rolling windows and can repeat or miss text at boundaries. It needs compatible trained weights. A 135-feature encoder is incompatible.
 
@@ -40,7 +50,7 @@ DTW scoring and ONNX WASM run in local workers. Each worker accepts one active j
 
 ## Unknown decisions and personalized training
 
-A pose gate checks hand shape energy and wrist height or motion. An ambiguous learned distribution is rejected for a top score below 0.75, margin below 0.15 or normalized entropy above 0.55. Combined ranking also checks the best distinct alternatives. The dwell and review thresholds still apply. These are experimental filters. They can miss static signs, reject ambiguous pairs or accept unfamiliar movements. Only the personal classifier has a fitted temperature when enough takes exist. External model scores, rule rankings and CTC beam scores are uncalibrated.
+A pose gate checks hand shape energy and wrist height or motion. An ambiguous learned distribution is rejected for a top score below 0.75, margin below 0.15 or normalized entropy above 0.55. Combined ranking also checks the best distinct alternatives. Isolated signs use dwell. Live CTC spelling uses two-window agreement and the review threshold. These are experimental filters. They can miss static signs, reject ambiguous pairs or accept unfamiliar movements. The personal classifier can fit a temperature when enough takes exist. The Python trainer embeds a validation-fitted temperature in exported logits. Rule rankings and decoder beam scores remain uncalibrated.
 
 In Tab 3 train with at least two signs and two independent takes per sign. The most recent fifth of each class, at least one take, stays out for final validation. With at least three takes in every class, one additional take per class is reserved to fit a temperature by negative log likelihood. Otherwise temperature stays at 1. Only training takes receive a small in-plane rotation. The report shows held-out top-1 precision, recall and F1 for each class and their unweighted Macro-F1. Missed classes score zero. Training accuracy is separate. This measures the personal classifier alone, before rejection. Reused recordings and same-signer evaluation can inflate scores.
 
@@ -58,7 +68,7 @@ JSON review exports include timestamps, candidate labels, tracking coverage, tra
 
 Video, pose data and model execution stay on the device. The app includes no remote inference endpoint. Speech controls require a local English voice or a browser that supports local-only recognition. Type replies when unavailable. Dependency downloads require network access.
 
-Before release, test on iPhone Safari and desktop browsers. Check stop/restart, camera flip, held signs, sustained inference, three model schemas, local model restoration after reload, trim controls, a DON'T label export/import and a variable-frame-rate clip. Evaluate accuracy with independent examples and Deaf signer review. No real-device or signer benchmark is claimed here.
+Before release, test on iPhone Safari and desktop browsers. Check stop/restart, camera flip, held signs, sustained inference, four model schemas, local model restoration after reload, trim controls, a DON'T label export/import and a variable-frame-rate clip. Evaluate accuracy with independent examples and Deaf signer review. No real-device or signer benchmark is claimed here.
 
 ## Dataset boundaries
 
