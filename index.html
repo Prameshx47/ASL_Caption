@@ -7,11 +7,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ASL Studio" />
   <meta name="theme-color" content="#0b101b" />
-  <title>ASL Live Caption Studio v6.0 — Mobile &amp; iOS Safari</title>
+  <title>ASL Live Caption Studio v7.0 — Mobile &amp; iOS Safari</title>
   <link rel="stylesheet" href="style.css" />
 
   <!-- MediaPipe Holistic & TensorFlow.js / ONNX Runtime Web -->
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic/holistic.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.min.js" crossorigin="anonymous"></script>
 </head>
@@ -24,10 +24,10 @@
   <!-- Top App Header -->
   <header class="app-header">
     <div class="brand-group">
-      <div class="brand-badge">ASL v6.0</div>
+      <div class="brand-badge">ASL v7.0</div>
       <div>
         <h1>ASL Live Caption Studio</h1>
-        <p class="subtitle">Holistic Motion AI &bull; iOS Safari Ready &bull; 100% Local</p>
+        <p class="subtitle">Holistic Motion AI &bull; On-device processing</p>
       </div>
     </div>
 
@@ -83,8 +83,8 @@
       <button class="chip-sim" data-sim-type="sign" data-sim-val="THANK YOU" data-sim-conf="0.93">THANK YOU</button>
       <button class="chip-sim" data-sim-type="sign" data-sim-val="WORK" data-sim-conf="0.92">WORK (2-Hand)</button>
       <button class="chip-sim" data-sim-type="sign" data-sim-val="MORE" data-sim-conf="0.94">MORE (2-Hand)</button>
-      <button class="chip-sim" data-sim-type="nmm" data-sim-val="BROW_RAISE">Eyebrow Raise [?]</button>
-      <button class="chip-sim" data-sim-type="nmm" data-sim-val="HEAD_SHAKE">Headshake [NEG]</button>
+      <button class="chip-sim" data-sim-type="nmm" data-sim-val="BROW_RAISE">Eyebrow Raise</button>
+      <button class="chip-sim" data-sim-type="nmm" data-sim-val="HEAD_SHAKE">Headshake</button>
       <button class="chip-sim" data-sim-type="uncertain" data-sim-val="PLEASE" data-sim-alt="SORRY" data-sim-conf="0.74">Uncertain Sign (74%)</button>
       <button class="chip-sim" data-sim-type="spell" data-sim-val="THSNK">Typo: THSNK</button>
     </div>
@@ -136,7 +136,8 @@
                 <span class="pred-source" id="liveSignSource">Waiting</span>
               </div>
               <div class="pred-metrics">
-                <span id="liveConfidenceText">Margin Conf: 0%</span>
+                <span id="liveConfidenceText">Ranking score: 0%</span>
+                <span id="ranking" aria-label="Top matches and review cues"></span>
                 <div class="hold-bar-bg">
                   <div class="hold-bar-fill" id="holdProgressBar"></div>
                 </div>
@@ -157,6 +158,7 @@
             <button class="seg-btn" data-mode="LETTERS">Letters</button>
             <button class="seg-btn" data-mode="NUMBERS">Numbers</button>
           </div>
+          <label class="accuracy-badge">Signing hand <select id="handPreference"><option value="AUTO">Auto</option><option value="LEFT">Left</option><option value="RIGHT">Right</option></select></label>
           <div class="accuracy-badge" id="validatedAccuracyBadge" title="Measured from your Practice Test sessions">
             Measured Accuracy: <strong>Untested</strong>
           </div>
@@ -170,7 +172,7 @@
           <button id="btnUndo" class="btn btn-xs btn-secondary" type="button" disabled>Undo Last</button>
         </div>
         <div id="queueChipsContainer" class="queue-chips">
-          <span class="muted-hint">Uncertain signs (&lt;85% margin confidence) and spelling fixes appear here for 1-tap approval.</span>
+          <span class="muted-hint">Uncertain signs (&lt;85% ranking score) and spelling fixes appear here for 1-tap approval.</span>
         </div>
       </div>
 
@@ -218,8 +220,8 @@
           <p class="panel-desc">Record <strong>3+ takes</strong> per sign at slightly different speeds and angles so DTW and the neural classifier learn natural movement.</p>
 
           <div class="form-row">
-            <input type="text" id="customSignInput" class="text-input" placeholder="Sign label (e.g., COFFEE, MEETING, HELP)" maxlength="32" />
-            <button id="btnRecordTake" class="btn btn-primary" type="button">Record 1.6s Take</button>
+            <input type="text" id="customSignInput" class="text-input" placeholder="Sign label (e.g., COFFEE, MEETING, HELP)" maxlength="40" />
+            <button id="btnRecordTake" class="btn btn-primary" type="button">Record 24-Frame Take</button>
           </div>
 
           <div class="record-status-box" id="recordStatusBox">
@@ -324,7 +326,7 @@
         <div class="panel-section">
           <h3>3. Engine Thresholds &amp; Dictionary</h3>
           <label class="slider-row">
-            <span>Confidence Gate: <strong id="confGateVal">85%</strong></span>
+            <span>Ranking threshold: <strong id="confGateVal">85%</strong></span>
             <input type="range" id="confGateSlider" min="65" max="96" value="85" />
           </label>
           <label class="slider-row">
@@ -388,4 +390,3 @@
   <script src="script.js"></script>
 </body>
 </html>
-
