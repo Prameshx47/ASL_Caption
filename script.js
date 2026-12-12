@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v7.0 — Mobile & iOS Safari Engine
+   ASL Live Caption Studio v7.1 — Mobile & iOS Safari Engine
    - MediaPipe Holistic (Face, Upper-Body Pose, & Dual Hands)
    - 24-Frame x 64-Float Temporal Motion Sequences (DTW + TF.js 1D-CNN + ONNX)
    - Release-Locked Finite State Machine (IDLE -> DETECTING -> COMMITTED -> WAIT_FOR_RELEASE)
@@ -25,6 +25,207 @@
     return result;
   }
 
+  // One in flight, one replaceable pending request. A superseded frame cannot commit.
+  function latestQueue(run){
+    let running=false,pending;
+    async function drain(job){
+      running=true;
+      try { job.resolve(await run(job.payload)); }
+      catch(error){job.reject(error);}
+      finally {
+        running=false;
+        if(pending){const next=pending;pending=null;drain(next);}
+      }
+    }
+    return payload=>new Promise((resolve,reject)=>{
+      const job={payload,resolve,reject};
+      if(!running)return void drain(job);
+      pending?.reject(Error('Superseded frame'));
+      pending=job;
+    });
+  }
+
+  function inferenceWorker(){
+    let model,library={};
+    self.onmessage=async ({data:job})=>{
+      try {
+        if(job.kind==='dtw'){
+          if(job.library)library=job.library;
+          self.postMessage({result:scoreTemplates(job.flat,library,computeSequenceDTW)});
+          return;
+        }
+        if(job.kind==='load'){
+          const base='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/';
+          importScripts(base+'ort.min.js');
+          ort.env.wasm.wasmPaths=base;
+          ort.env.wasm.numThreads=1;
+          model=await ort.InferenceSession.create(job.buf,{executionProviders:['wasm']});
+          self.postMessage({result:{inputNames:model.inputNames,outputNames:model.outputNames}});
+          return;
+        }
+        const tensor=new ort.Tensor('float32',job.data,job.dims);
+        const outputs=await model.run({[model.inputNames[0]]:tensor});
+        const out=outputs[model.outputNames[0]];
+        self.postMessage({result:{dims:out.dims,data:out.data}});
+      } catch(error){self.postMessage({error:String(error)});}
+    };
+  }
+
+  function workerChannel(){
+    const code='const SEQ_LEN=24,FEAT_DIM=64;let prior=new Float32Array(25),current=new Float32Array(25);'+
+      computeSequenceDTW.toString()+scoreTemplates.toString()+'('+inferenceWorker.toString()+')();';
+    const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+    let worker,closed=false,fail;
+    try { worker=new Worker(url); } finally { URL.revokeObjectURL(url); }
+    function close(){
+      closed=true;
+      worker.terminate();
+      fail?.(Error('Worker closed'));
+    }
+    const send=latestQueue(job=>new Promise((resolve,reject)=>{
+      if(closed)return reject(Error('Worker unavailable'));
+      const timer=setTimeout(close,job.kind==='load'?30000:10000);
+      function end(){clearTimeout(timer);fail=null;}
+      fail=error=>{end();reject(error);};
+      worker.onerror=e=>{fail?.(Error(e.message));close();};
+      worker.onmessage=({data})=>{end();data.error?reject(Error(data.error)):resolve(data.result);};
+      try { worker.postMessage(job); } catch(error){end();reject(error);}
+    }));
+    return {send,close};
+  }
+
+  async function openModel(buf){
+    if(typeof Worker==='undefined')return ort.InferenceSession.create(buf,{executionProviders:['wasm']});
+    const channel=workerChannel();
+    try {
+      const names=await channel.send({kind:'load',buf});
+      return {...names,worker:true,release:channel.close,async run(inputs){
+        const {data,dims}=inputs[names.inputNames[0]];
+        const output=await channel.send({kind:'run',data,dims});
+        return {[names.outputNames[0]]:output};
+      }};
+    } catch(error){channel.close();throw error;}
+  }
+
+  let dtwChannel,libraryRevision=0,sentRevision=-1;
+  function scoreTemplates(flat,library,distance){
+    return Object.entries(library).map(([label,{takes}])=>{
+      let best=Infinity;
+      for(const take of takes)best=Math.min(best,distance(flat,take));
+      return {label,score:Math.min(.99,Math.exp(-1.65*best)),type:'SIGN',source:'Custom DTW Motion'};
+    });
+  }
+
+  async function templateMatches(flat,library){
+    if(!Object.keys(library).length)return [];
+    if(typeof Worker==='undefined')return scoreTemplates(flat,library,computeSequenceDTW);
+    dtwChannel??=workerChannel();
+    const revision=libraryRevision;
+    const channel=dtwChannel;
+    try {
+      const result=await channel.send({kind:'dtw',flat,library:revision===sentRevision?null:library});
+      sentRevision=revision;
+      return result;
+    } catch(error){
+      if(error.message!=='Superseded frame' && channel===dtwChannel){
+        channel.close();
+        dtwChannel=null;
+        sentRevision=-1;
+      }
+      throw error;
+    }
+  }
+
+  // Right-aligned 20 Hz grid. Optional edge padding is for classifier warm-up only.
+  function resampleSequence(frames,count=24,width=64,field='feat',warmup=false){
+    if(!frames.length)return null;
+    const start=frames.at(-1).ms-(count-1)*50;
+    const out=new Float32Array(count*width);
+    let hi=frames.length-1;
+    for(let i=count-1;i>=0;i--){
+      const target=start+i*50;
+      while(hi>0 && frames[hi-1].ms>=target){
+        const dt=frames[hi].ms-frames[hi-1].ms;
+        if(dt<0||dt>150)return null;
+        hi--;
+      }
+      const b=frames[hi],a=b.ms===target?b:frames[hi-1];
+      if(!a){
+        if(!warmup)return null;
+        for(let j=0;j<=i;j++)out.set(b[field],j*width);
+        return out;
+      }
+      if(b.ms-a.ms>150 || a.ms>target || a[field]?.length!==width || b[field]?.length!==width)return null;
+      const fraction=a===b?0:(target-a.ms)/(b.ms-a.ms);
+      const offset=i*width;
+      for(let k=0;k<width;k++)out[offset+k]=a[field][k]*(1-fraction)+b[field][k]*fraction;
+      // Do not interpolate a wrist toward zero across an unresolved observation gap.
+      if(width===161 && a!==b){
+        for(let side=0;side<2;side++){
+          const mask=153+side;
+          const present=a.f[mask]>0 && b.f[mask]>0;
+          out[offset+mask]=present ? .5 : 0;
+          if(!present)out.fill(0,offset+27+side*63,offset+90+side*63);
+        }
+      }
+    }
+    return out;
+  }
+
+  function keepWindow(buffer,ms,count){
+    const cutoff=ms-(count-1)*50;
+    while(buffer.length>1 && buffer[1].ms<=cutoff)buffer.shift();
+  }
+
+  function activePose(input,frames){
+    if(!input.domHand)return false;
+    const f=input.feat;
+    let energy=0;
+    for(let i=3;i<24;i++)energy+=f[i]*f[i];
+    const previous=frames.at(-2);
+    const speed=previous?Math.hypot(f[48]-previous.feat[48],f[49]-previous.feat[49])*
+      1000/Math.max(1,frames.at(-1).ms-previous.ms):0;
+    return energy>.12 && (f[49]<.85 || speed>.45);
+  }
+
+  function distribution(scores,temperature=1){
+    const logits=scores.map(v=>Math.log(Math.max(1e-9,v))/temperature);
+    const max=Math.max(...logits);
+    const values=logits.map(x=>Math.exp(x-max));
+    const sum=values.reduce((a,b)=>a+b,0);
+    return values.map(x=>x/sum);
+  }
+
+  function uncertain(scores,threshold=.75){
+    const sorted=[...scores].sort((a,b)=>b-a);
+    const entropy=sorted.length>1?-sorted.reduce((h,p)=>h+p*Math.log(Math.max(p,1e-9)),0)/Math.log(sorted.length):0;
+    return !sorted.length || !sorted.every(Number.isFinite) || sorted[0]<threshold ||
+      sorted[0]-(sorted[1]??0)<.15 || entropy>.55;
+  }
+
+  function decodeCTC(output,vocab){
+    const [batch,time,width]=output.dims;
+    if(output.dims.length!==3||batch!==1||width!==vocab.length||time<1||
+       output.data.length!==time*width)throw Error('Invalid CTC output');
+    const rows=[];
+    for(let t=0;t<time;t++){
+      const row=Array.from(output.data.slice(t*width,(t+1)*width));
+      const max=Math.max(...row);
+      const norm=max+Math.log(row.reduce((sum,x)=>sum+Math.exp(x-max),0));
+      rows.push(row.map(x=>x-norm));
+    }
+    const beams=ctcPrefixBeamDecode(rows,vocab);
+    const best=beams[0];
+    if(!best?.text.trim())return null;
+    const masses=beams.map(b=>Math.exp(b.logProb));
+    const relative=distribution(masses);
+    const score=Math.exp(best.logProb/time);
+    if(uncertain(relative)||score<.75)return null;
+    return {label:best.text,type:'LETTER',source:'CTC spelling',confidence:score,
+      margin:relative[0]-(relative[1]??0),uncertainFlags:['NAME'],
+      top3:beams.slice(0,3).map((b,i)=>({label:b.text||'blank',score:relative[i],source:'CTC'}))};
+  }
+
   // Application State
   const state = {
     camRunning: false,
@@ -33,7 +234,7 @@
     holistic: null,
     rafId: null,
     isProcessingFrame: false, generation: 0, dominantHand: 'AUTO',
-    neutralSince:null, missingSince:null, observedAt:null, dropout:false,
+    neutralSince:null, missingSince:null, observedAt:null, wasDual:false, dropout:false,
     onnxExpectedClasses:0,
     liteMode: window.innerWidth < 900,
     recognitionMode: "AUTO", // "AUTO" | "LETTERS" | "NUMBERS"
@@ -221,6 +422,7 @@
       for (const item of all) {
         state.customSigns[item.label] = item;
       }
+      libraryRevision++;
       renderSavedSignsList();
     } catch (err) {
       console.warn("IndexedDB load fallback:", err);
@@ -228,6 +430,7 @@
   }
 
   async function saveSignToDB(signObj) {
+    libraryRevision++;
     state.customSigns[signObj.label] = signObj;
     renderSavedSignsList();
     try {
@@ -240,6 +443,7 @@
   }
 
   async function deleteSignFromDB(label) {
+    libraryRevision++;
     delete state.customSigns[label];
     renderSavedSignsList();
     try {
@@ -261,7 +465,7 @@
     el.savedSignsList.innerHTML = keys.map((label) => {
       const item = state.customSigns[label];
       const count = item.takes.length;
-      const qualityNote = count >= 3 ? "Ready for DTW + TF.js" : `Record ${3 - count} more take(s)`;
+      const qualityNote=count>=3?"Ready for calibration":count===2?"Ready for training":"Record one more take to train";
       return `
         <div class="saved-sign-item">
           <div class="saved-sign-meta">
@@ -287,6 +491,12 @@
   // ==========================================================================
   function stopActiveStream() {
     state.generation++;
+    state.activeFrame?.cancel?.();
+    state.activeFrame?.finish();
+    state.activeFrame=null;
+    state.isProcessingFrame=false;
+    retireTracker();
+    state.wasDual=false;
     ui('ranking').textContent='';
     Object.assign(state,{observedAt:null,dropout:false,neutralSince:null,missingSince:null,
       lastHandSeenTime:0,candidateStartTime:0,v6Buffer:[],frameBuffer:[],indexTrail:[],pinkyTrail:[],side:null,
@@ -330,25 +540,48 @@
       minDetectionConfidence: 0.55,
       minTrackingConfidence: 0.55
     });
-    state.holistic.onResults(results => {
+    const owner=state.holistic;
+    owner.onResults(results => {
+      if(owner!==state.holistic)return;
       const frame=state.activeFrame;
       if(!frame)return;
-      const work=frame.generation===state.generation ? onHolisticResults(results) : Promise.resolve();
+      const work=frame.generation===state.generation ? onHolisticResults(results,frame) : Promise.resolve();
       work.then(()=>frame.finish(),error=>frame.finish(error));
       return work;
     });
   }
 
+  function retireTracker(){
+    const old=state.holistic;
+    state.holistic=null;
+    if(old?.close)Promise.resolve().then(()=>old.close()).catch(console.warn);
+  }
+
   async function processFrame(generation){
-    let finish;
+    if(!state.holistic)await initHolisticIfNeeded();
+    if(generation!==state.generation)return;
+    let finish,timer;
     const completed=new Promise(resolve=>{finish=resolve;});
-    state.activeFrame={generation,finish};
+    let cancel;
+    const cancellation=new Promise(resolve=>{cancel=resolve;});
+    const frame=state.activeFrame={generation,finish,cancel};
     try {
-      await state.holistic.send({image:el.webcam});
-      const error=await completed;
-      if(error)throw error;
+      const timeout=new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('Tracking timed out')),3000);
+      });
+      const sent=state.holistic.send({image:el.webcam});
+      const checked=completed.then(error=>{if(error)throw error;});
+      await Promise.race([Promise.all([sent,checked]),timeout,cancellation]);
+    } catch(error){
+      if(state.activeFrame===frame){
+        state.candidateLabel=null;
+        state.candidateStartTime=0;
+        retireTracker();
+      }
+      throw error;
     } finally {
-      state.activeFrame=null;
+      clearTimeout(timer);
+      if(state.activeFrame===frame)state.activeFrame=null;
     }
   }
 
@@ -359,9 +592,11 @@
       return;
     }
 
+    stopActiveStream();
+    const generation=state.generation;
     try {
-      stopActiveStream();
       await initHolisticIfNeeded();
+      if(generation!==state.generation)return;
 
       // Explicit iOS Safari attributes
       el.webcam.setAttribute("playsinline", "");
@@ -379,9 +614,14 @@
       };
 
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      if(generation!==state.generation){
+        stream.getTracks().forEach(track=>track.stop());
+        return;
+      }
       state.stream = stream;
       el.webcam.srcObject = stream;
       await el.webcam.play();
+      if(generation!==state.generation)return;
 
       applyMirroring();
       state.camRunning = true;
@@ -390,7 +630,6 @@
       el.cameraPlaceholder.classList.add("hidden");
       el.qualityText.textContent = "Tracking Active";
 
-      const generation = state.generation;
       const processLoop = async () => {
         if (generation !== state.generation) return;
         if (!state.camRunning) return;
@@ -401,7 +640,7 @@
           } catch (e) {
             console.warn("Holistic frame skip:", e);
           } finally {
-            state.isProcessingFrame = false;
+            if(generation===state.generation)state.isProcessingFrame=false;
           }
         }
         if (generation === state.generation) state.rafId = requestAnimationFrame(processLoop);
@@ -409,6 +648,8 @@
       state.rafId = requestAnimationFrame(processLoop);
       showToast(`Camera started (${state.facingMode === "user" ? "Front" : "Rear"})`);
     } catch (err) {
+      if(generation!==state.generation)return;
+      stopActiveStream();
       console.error("Camera error:", err);
       showToast("Camera permission denied or unavailable. Use Simulator bar to test.");
       state.camRunning = false;
@@ -462,7 +703,7 @@
   function track(results, ms) {
     // Preserve anatomical features during occlusion without splicing the other hand into a take.
     const both = results.leftHandLandmarks && results.rightHandLandmarks;
-    const elapsed = ms - state.observedAt;
+    const elapsed = state.observedAt==null ? Infinity : ms-state.observedAt;
     const held = state.side && !results[state.side==='L'?'leftHandLandmarks':'rightHandLandmarks']
       && elapsed>=0 && elapsed<=HAND_DROP_GRACE_MS && state.wasDual;
     const input=extractHolisticFeatureVector(results,ms);
@@ -496,7 +737,7 @@
       // Only close a gap when both endpoints are real and on the same side.
       let j=history.length-1;
       while(j>=0 && !history[j].raw[k])j--;
-      if(j<0 || ms-history[j].ms>150)return;
+      if(j<0 || ms<=history[j].ms || ms-history[j].ms>150)return;
       const start=history[j];
       for(const mid of history.slice(j+1)){
         const t=(mid.ms-start.ms)/(ms-start.ms);
@@ -511,12 +752,13 @@
     }
     f[160]=Number(Boolean(face?.[10]&&face[152]&&face[1]));
     history.push(frame);
-    if(history.length>Math.max(24,state.onnxShape?.[1]||0))history.shift();
+    keepWindow(history,ms,Math.max(24,state.onnxShape[1]));
     const side=input.domHand ? (input.domHand===hands[0]?'L':'R') : null;
     if (held && side) return {...input,frame,occluded:true};
     if (state.side && (elapsed<0 || elapsed>750 || (side && side!==state.side) ||
         ((!side || state.dropout) && elapsed>HAND_DROP_GRACE_MS))) {
       state.side=null;
+      if(state.isRecordingTake)state.recordedFrames=[];
       state.wasDual=false;
       state.frameBuffer.length=state.indexTrail.length=state.pinkyTrail.length=0;
       state.candidateLabel=null;
@@ -525,10 +767,11 @@
     state.dropout=!side;
     if(side){
       state.wasDual=Boolean(both);state.side=side;state.observedAt=ms;
-      state.frameBuffer.push(input.feat);
-      if(state.frameBuffer.length>SEQ_LEN)state.frameBuffer.shift();
+      state.frameBuffer.push({ms,feat:input.feat,hand:canonicalizeFingerspellingHand(input.domHand,side)});
+      keepWindow(state.frameBuffer,ms,Math.max(24,state.onnxShape[1]));
       for(const [trail,id] of [[state.indexTrail,8],[state.pinkyTrail,20]]){
         const {x,y}=input.domHand[id];
+        if(trail.length && ms<trail.at(-1).ms)trail.length=0;
         trail.push({x,y,ms,scale:Math.max(.04,dist3(input.domHand[0],input.domHand[9]))});
         while(trail.length>150 || ms-trail[0].ms>1200)trail.shift();
       }
@@ -630,6 +873,7 @@
       const dx=(face[1].x-face[10].x)/faceHeight,dy=(face[1].y-face[10].y)/faceHeight;
       const c=Math.cos(angle),s=Math.sin(angle);
       for(const [arr,v] of [[n.noseXHistory,c*dx+s*dy],[n.noseYHistory,c*dy-s*dx]]){
+        if(arr.length && ms<arr.at(-1).ms)arr.length=0;
         arr.push({ms,v});
         while(ms-arr[0].ms>750)arr.shift();
       }
@@ -876,33 +1120,14 @@
     return flat;
   }
 
-  function classifyCustomDTW(currentFlatSeq) {
-    const labels = Object.keys(state.customSigns);
-    if (!labels.length) return [];
-    const results = [];
-    for (const label of labels) {
-      const takes = state.customSigns[label].takes;
-      let bestDist = Infinity;
-      for (const takeArr of takes) {
-        const d = computeSequenceDTW(currentFlatSeq, takeArr);
-        if (d < bestDist) bestDist = d;
-      }
-      // Convert normalized DTW distance into calibrated similarity score
-      const score = Math.max(0, Math.min(0.99, Math.exp(-1.65 * bestDist)));
-      results.push({ label, score, type: "SIGN", source: "Custom DTW Motion" });
-    }
-    return results;
-  }
-
   async function classifyWithModelsAndRules(holisticOut) {
-    let candidates = classifyHeuristicASL(holisticOut.domHand, holisticOut.secHand, holisticOut.bodyZone);
-
-    if (state.frameBuffer.length >= 12) {
-      const flatSeq = flattenFrameBuffer(state.frameBuffer);
-
-      // 1. Custom DTW Motion Matching
-      const dtwMatches = classifyCustomDTW(flatSeq);
-      candidates = candidates.concat(dtwMatches);
+    const dims=state.onnxShape;
+    const ctc=dims[2]===63 && state.recognitionMode==='LETTERS' && state.onnxSession;
+    let candidates=classifyHeuristicASL(holisticOut.domHand,holisticOut.secHand,holisticOut.bodyZone);
+    const flatSeq=resampleSequence(state.frameBuffer);
+    if(flatSeq && !ctc){
+      const dtwMatches=await templateMatches(flatSeq,state.customSigns);
+      candidates=candidates.concat(dtwMatches);
 
       // 2. Trained TensorFlow.js 1D-CNN
       if (state.tfModel && state.tfLabels.length >= 2 && typeof tf !== "undefined") {
@@ -911,10 +1136,12 @@
             const input = tf.tensor3d(flatSeq, [1, SEQ_LEN, FEAT_DIM]);
             return state.tfModel.predict(input).dataSync();
           });
-          for (let i = 0; i < state.tfLabels.length; i++) {
+          const calibrated=distribution(Array.from(probs),state.temperature);
+          if(uncertain(calibrated) && state.recognitionMode==='AUTO' && !state.onnxSession)return null;
+          if(!uncertain(calibrated))for (let i = 0; i < state.tfLabels.length; i++) {
             candidates.push({
               label: state.tfLabels[i],
-              score: probs[i],
+              score: calibrated[i],
               type: "SIGN",
               source: "TF.js 1D-CNN"
             });
@@ -925,42 +1152,38 @@
       }
 
     }
-    const v6=state.onnxShape[2]===161;
-    if(v6 ? state.v6Buffer.length>=state.onnxShape[1] : state.frameBuffer.length>=12){
-      // 3. External ONNX Runtime Session
-      if (state.onnxSession && typeof ort !== "undefined") {
-        try {
-          const session=state.onnxSession, labels=state.onnxLabels;
-          const inputName = session.inputNames[0];
-          const dims=state.onnxShape;
-          let data;
-          if(dims[2]===161){
-            data=new Float32Array(dims[1]*161);
-            const seq=state.v6Buffer.slice(-dims[1]);
-            seq.forEach((item,i)=>data.set(item.f,(dims[1]-seq.length+i)*161));
-          }
-          else data=flattenFrameBuffer(state.frameBuffer);
-          const tensor = new ort.Tensor("float32", data, dims);
-          const outMap = await exclusive(() => session.run({ [inputName]: tensor }));
-          const outTensor = outMap[session.outputNames[0]];
-          const logits = Array.from(outTensor.data);
-          const maxLogit = Math.max(...logits);
-          const exps = logits.map((v) => Math.exp(v - maxLogit));
-          const sumExp = exps.reduce((a, b) => a + b, 0);
-          exps.forEach((e, idx) => {
-            const lbl = labels[idx] || `ONNX_${idx}`;
-            candidates.push({
-              label: lbl,
-              score: e / sumExp,
-              type: "SIGN",
-              source: "ONNX Model"
-            });
+    const active=activePose(holisticOut,state.frameBuffer);
+    const session=state.onnxSession,labels=state.onnxLabels;
+    if(session && (ctc||dims[2]!==63)){
+      const [_,steps,width]=dims;
+      const frames=width===161?state.v6Buffer:state.frameBuffer;
+      const field=width===161?'f':ctc?'hand':'feat';
+      let data=resampleSequence(frames,steps,width,field);
+      const ready=!!data;
+      // Keep the legacy early inference cadence but discard padded predictions.
+      if(!ready&&!ctc&&frames.length>=(width===161?steps:12))
+        data=resampleSequence(frames,steps,width,field,true);
+      if(data){
+        const tensor=new ort.Tensor('float32',data,dims);
+        const run=()=>session.run({[session.inputNames[0]]:tensor});
+        const outputs=await (session.worker?run():exclusive(run));
+        if(session!==state.onnxSession || labels!==state.onnxLabels)return null;
+        const out=outputs[session.outputNames[0]];
+        if(ctc)return active&&labels.length?decodeCTC(out,labels):null;
+        if(ready && labels.length===out.data.length){
+          const logits=Array.from(out.data);
+          const max=Math.max(...logits);
+          const probs=distribution(logits.map(x=>Math.exp(x-max)));
+          if(uncertain(probs))return null;
+          probs.forEach((score,i)=>{
+            const label=labels[i];
+            const type=/^[A-Z]$/.test(label)?'LETTER':/^\d+$/.test(label)?'NUMBER':'SIGN';
+            candidates.push({label,score,type,source:'ONNX Model'});
           });
-        } catch (err) {
-          console.warn("ONNX inference skip:", err);
         }
       }
     }
+    if(ctc||!active)return null;
 
     // Apply Mode Filter & Context Disambiguation (Fix for V/2, W/6, F/OK)
     candidates = candidates.filter((c) => {
@@ -990,6 +1213,10 @@
     const top = sorted[0];
     const runnerUpScore = sorted[1] ? sorted[1].score : 0.45;
     const margin=top.score-(sorted[1]?.score??0);
+    // Do not treat unrelated matcher scores as probabilities. Apply a conservative
+    // ambiguity check to the three strongest distinct labels.
+    const strengths=sorted.slice(0,3).map(c=>c.score);
+    if(top.score<.75 || margin<.15 || uncertain(distribution(strengths,.12)))return null;
     const uncertainFlags=[];
     if(top.type==='NUMBER'||/^\d+$/.test(top.label))uncertainFlags.push('NUMBER');
     if(state.nmm.headShake)uncertainFlags.push('NEGATION');
@@ -1010,7 +1237,7 @@
   // ==========================================================================
   return {detectJTrajectory,detectZTrajectory,computeSequenceDTW,track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer};
   }
-  const {track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer}=makeEngine(state);
+  const {computeSequenceDTW,track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer}=makeEngine(state);
   // 5. Release-Locked Finite State Machine & Frame Pipeline
   // ==========================================================================
   function setFsmState(next) {
@@ -1022,7 +1249,7 @@
     if (next === "WAIT_FOR_RELEASE") el.fsmDot.classList.add("locked");
   }
 
-  async function onHolisticResults(results) {
+  async function onHolisticResults(results,frame) {
     const canvas = el.overlayCanvas;
     const ctx = canvas.getContext("2d");
     if (el.webcam.videoWidth && canvas.width !== el.webcam.videoWidth) {
@@ -1051,14 +1278,21 @@
     if(holisticOut.occluded){state.neutralSince=null;return;}
     // Custom Multi-Take Recording Capture
     if (state.isRecordingTake) {
-      if(!holisticOut.handCount)return;
-      state.recordedFrames.push(holisticOut.feat);
-      const pct = Math.min(100, Math.round((state.recordedFrames.length / SEQ_LEN) * 100));
-      el.recordFrameCount.textContent = `${state.recordedFrames.length} / ${SEQ_LEN}`;
-      el.recordProgressBar.style.width = `${pct}%`;
-      if (state.recordedFrames.length >= SEQ_LEN) {
-        finishRecordingTake();
+      if(!holisticOut.handCount){
+        if(state.recordedFrames.length && now-state.recordedFrames.at(-1).ms>150){
+          state.recordedFrames=[];
+          el.recordFrameCount.textContent='0 / 24';
+          el.recordProgressBar.style.width='0%';
+        }
+        return;
       }
+      const frames=state.recordedFrames;
+      if(frames.length && (now-frames.at(-1).ms>150 || now<frames.at(-1).ms))frames.length=0;
+      frames.push({ms:now,feat:holisticOut.feat});
+      const count=Math.min(24,1+Math.floor((now-frames[0].ms)/50));
+      el.recordFrameCount.textContent=count+' / 24';
+      el.recordProgressBar.style.width=count/24*100+'%';
+      if(count===24)await finishRecordingTake();
       return;
     }
 
@@ -1107,8 +1341,14 @@
     state.autoPeriodInserted = false;
 
     const generation=state.generation;
-    const pred = await classifyWithModelsAndRules(holisticOut);
-    if(generation!==state.generation)return;
+    let pred;
+    try { pred=await classifyWithModelsAndRules(holisticOut); }
+    catch(error){
+      console.warn('Inference skipped',error);
+      if(generation===state.generation){state.candidateLabel=null;el.liveSignSource.textContent='Inference unavailable';}
+      return;
+    }
+    if(generation!==state.generation || (frame && state.activeFrame!==frame))return;
     ui('ranking').textContent=pred ? [
       ...pred.top3.map(c=>c.label+' '+Math.round(c.score*100)),
       ...pred.uncertainFlags.map(f=>'Verify '+f.toLowerCase().replaceAll('_',' '))
@@ -1124,7 +1364,7 @@
         }
       } else setFsmState('IDLE');
       el.liveSignLabel.textContent="—";
-      el.liveSignSource.textContent="No match";
+      el.liveSignSource.textContent="Unknown · no clear match";
       el.liveConfidenceText.textContent="—";
       el.holdProgressBar.style.width="0%";
       return;
@@ -1491,7 +1731,8 @@
     state.isRecordingTake = false;
     el.btnRecordTake.disabled = false;
     const label = state.recordLabel;
-    const flat = flattenFrameBuffer(state.recordedFrames);
+    const flat=resampleSequence(state.recordedFrames);
+    if(!flat)return showToast('Tracking gap. Please record again.');
 
     const existing = state.customSigns[label] || { label, takes: [], updatedAt: Date.now() };
     existing.takes.push(flat);
@@ -1626,6 +1867,106 @@
   // ==========================================================================
   // 9. On-Device TensorFlow.js 1D-CNN Trainer & ONNX Loader
   // ==========================================================================
+  const PERSONAL='indexeddb://asl-personal-v1';
+
+  function splitTakes(library,labels){
+    const train=[],validation=[],calibration=[];
+    const canCalibrate=labels.every(label=>library[label].takes.length>=3);
+    labels.forEach((label,y)=>{
+      const takes=library[label].takes;
+      if(takes.length<2)throw Error('Record at least two takes per sign.');
+      const held=Math.max(1,Math.floor(takes.length/5));
+      takes.forEach((x,i)=>{
+        if(x.length!==1536||!x.every(Number.isFinite))throw Error('Invalid training sequence');
+        if(i>=takes.length-held)validation.push({x,y});
+        else if(canCalibrate && i===takes.length-held-1)calibration.push({x,y});
+        else {
+          train.push({x,y});
+          // Small in-plane rotation. Leave masks and face indicators unchanged.
+          const aug=Float32Array.from(x);
+          const angle=(i%2?1:-1)*.045;
+          for(let j=0;j<aug.length;j+=64)for(let k=j;k<j+54;k+=3){
+            aug[k]=x[k]*Math.cos(angle)-x[k+1]*Math.sin(angle);
+            aug[k+1]=x[k]*Math.sin(angle)+x[k+1]*Math.cos(angle);
+          }
+          train.push({x:aug,y});
+        }
+      });
+    });
+    return {train,validation,calibration};
+  }
+
+  function fitTemperature(rows){
+    let best=1,loss=Infinity;
+    for(const t of [1,.5,.75,1.25,1.5,2,3,4]){
+      const nll=rows.reduce((sum,{p,y})=>sum-Math.log(distribution(p,t)[y]),0);
+      if(nll<loss){loss=nll;best=t;}
+    }
+    return best;
+  }
+
+  function metrics(rows,labels){
+    const classes=labels.map((label,i)=>{
+      const predicted=rows.filter(r=>r.pred===i);
+      const actual=rows.filter(r=>r.y===i);
+      const hits=predicted.filter(r=>r.y===i).length;
+      const precision=hits/(predicted.length||1),recall=hits/(actual.length||1);
+      return {label,precision,recall,f1:2*precision*recall/(precision+recall||1)};
+    });
+    return {classes,n:rows.length,macro:classes.reduce((v,c)=>v+c.f1,0)/classes.length};
+  }
+
+  function showMetrics({report,calibrated}){
+    const pct=v=>(100*v).toFixed(1)+'%';
+    ui('validation').textContent=[
+      'Held-out Macro-F1 '+pct(report.macro)+' · '+report.n+' takes',
+      calibrated?'Temperature fitted on separate takes':'Uncalibrated · record 3+ takes per sign',
+      ...report.classes.map(c=>c.label+' · precision '+pct(c.precision)+' · recall '+pct(c.recall)+' · F1 '+pct(c.f1))
+    ].join('\n');
+  }
+
+  async function savePersonal(model,metadata){
+    model.setUserDefinedMetadata(metadata);
+    await model.save(PERSONAL);
+  }
+
+  function activatePersonal(model,metadata){
+    const {labels,temperature}=metadata;
+    if(metadata.version!==1 || labels.length!==model.outputs[0].shape.at(-1) ||
+       model.inputs[0].shape.slice(1).join()!=='24,64'||!(temperature>0))throw Error('Incompatible saved model');
+    showMetrics(metadata);
+    state.tfModel?.dispose();
+    Object.assign(state,{tfModel:model,tfLabels:labels,temperature});
+    el.tfjsModelStatus.textContent='Active · '+labels.length+' signs';
+  }
+
+  async function restorePersonal(){
+    if(typeof tf==='undefined')return;
+    let model;
+    try {
+      if(!(await tf.io.listModels())[PERSONAL])return;
+      model=await tf.loadLayersModel(PERSONAL);
+      if(state.tfModel){model.dispose();return;}
+      activatePersonal(model,model.getUserDefinedMetadata());
+    } catch(error){
+      model?.dispose();
+      el.tfjsTrainLog.textContent='Could not restore personal model. '+error.message;
+    }
+  }
+
+  function evaluate(model,rows){
+    return rows.map(({x,y})=>{
+      const p=tf.tidy(()=>Array.from(model.predict(tf.tensor3d(Float32Array.from(x),[1,24,64])).dataSync()));
+      if(!p.every(Number.isFinite))throw Error('Invalid validation score');
+      return {p,y,pred:p.indexOf(Math.max(...p))};
+    });
+  }
+
+  function accuracyText(logs){
+    const acc=logs.acc ?? logs.accuracy;
+    return Number.isFinite(acc)?Math.round(acc*100)+'%':'unavailable';
+  }
+
   async function trainTfjsModel() {
     const labels = Object.keys(state.customSigns);
     if (labels.length < 2) {
@@ -1641,24 +1982,14 @@
     el.tfjsModelStatus.textContent = "Training...";
     el.tfjsTrainLog.textContent = "Building 1D-CNN sequence tensors...";
 
+    let xTensor,yTensor,model;
     try {
-      const xsData = [];
-      const ysData = [];
-      labels.forEach((lbl, classIdx) => {
-        for (const take of state.customSigns[lbl].takes) {
-          xsData.push(Array.from(take));
-          ysData.push(classIdx);
-        }
-      });
-
-      const numSamples = xsData.length;
-      const flatX = new Float32Array(numSamples * SEQ_LEN * FEAT_DIM);
-      xsData.forEach((arr, i) => flatX.set(arr, i * SEQ_LEN * FEAT_DIM));
-
-      const xTensor = tf.tensor3d(flatX, [numSamples, SEQ_LEN, FEAT_DIM]);
-      const yTensor = tf.oneHot(tf.tensor1d(ysData, "int32"), labels.length);
-
-      const model = tf.sequential();
+      const {train,validation,calibration}=splitTakes(state.customSigns,labels);
+      const flat=new Float32Array(train.length*1536);
+      train.forEach(({x},i)=>flat.set(x,i*1536));
+      xTensor=tf.tensor3d(flat,[train.length,24,64]);
+      yTensor=tf.tidy(()=>tf.oneHot(tf.tensor1d(train.map(r=>r.y),'int32'),labels.length));
+      model=tf.sequential();
       model.add(tf.layers.conv1d({
         inputShape: [SEQ_LEN, FEAT_DIM],
         filters: 32,
@@ -1682,35 +2013,38 @@
         callbacks: {
           onEpochEnd: (epoch, logs) => {
             if ((epoch + 1) % 7 === 0) {
-              el.tfjsTrainLog.textContent = `Epoch ${epoch + 1}/28 — loss: ${logs.loss.toFixed(3)}, training accuracy: ${(logs.acc * 100).toFixed(0)}%`;
+              el.tfjsTrainLog.textContent = `Epoch ${epoch + 1}/28 — loss: ${logs.loss.toFixed(3)}, training accuracy: ${accuracyText(logs)}`;
             }
           }
         }
       });
 
-      xTensor.dispose();
-      yTensor.dispose();
-
-      state.tfModel?.dispose();
-      state.tfModel = model;
-      state.tfLabels = labels;
-      el.tfjsModelStatus.textContent = `Active (${labels.length} signs)`;
-      showToast("TF.js 1D-CNN model trained and active!");
+      const metadata={version:1,labels,temperature:fitTemperature(evaluate(model,calibration)),
+        calibrated:calibration.length>0,report:metrics(evaluate(model,validation),labels)};
+      await savePersonal(model,metadata);
+      activatePersonal(model,metadata);
+      showToast('Personal model saved on this device');
     } catch (err) {
+      if(model && model!==state.tfModel)model.dispose();
       el.tfjsTrainLog.textContent = `Training error: ${err.message}`;
       el.tfjsModelStatus.textContent = "Error";
     } finally {
+      xTensor?.dispose();
+      yTensor?.dispose();
       el.btnTrainTfjs.disabled = false;
     }
   }
 
   function modelShape(schema,t){
+    if(schema==='63'&&Number.isInteger(t)&&t>=4&&t<=256)return [1,t,63];
     if(schema==='64')return [1,24,64];
     if(schema!=='161'||!Number.isInteger(t)||t<4||t>256)throw Error('Select 4–256 time steps');
     return [1,t,161];
   }
 
+  let loadVersion=0;
   async function loadOnnxModelFile(file) {
+    const version=++loadVersion;
     if (typeof ort === "undefined") {
       showToast("ONNX Runtime Web not available.");
       return;
@@ -1719,26 +2053,29 @@
       const buf = await file.arrayBuffer();
       if (!window.crossOriginIsolated && ort.env?.wasm) ort.env.wasm.numThreads=1;
       const dims=modelShape(ui('schema').value,Number(ui('steps').value));
-      const session=await ort.InferenceSession.create(buf);
+      const session=await openModel(buf);
       try {
         if(session.inputNames.length!==1 || session.outputNames.length!==1)throw Error('Expected one input and one output');
         const test=new ort.Tensor('float32',new Float32Array(dims[1]*dims[2]),dims);
         const out=(await exclusive(() => session.run({[session.inputNames[0]]:test})))[session.outputNames[0]];
-        if(out.dims.length!==2 || out.dims[0]!==1 || out.dims[1]<2 || !out.data.every(Number.isFinite))
-          throw Error('Expected finite classifier scores [1, classes]');
-        state.onnxExpectedClasses=out.dims[1];
+        const ctc=dims[2]===63;
+        if(out.dims.length!==(ctc?3:2)||out.dims[0]!==1||out.dims.at(-1)<2||
+           (ctc&&out.dims[1]<1)||!out.data.every(Number.isFinite))
+          throw Error(ctc?'Expected [1,time,vocabulary]':'Expected [1,classes]');
+        if(version!==loadVersion){await session.release?.();return;}
+        state.onnxExpectedClasses=out.dims.at(-1);
       } catch(error){await session.release?.();throw error;}
       const old=state.onnxSession;
       state.onnxSession=session;
       state.onnxShape=dims;
       el.onnxModelStatus.textContent = `Loaded: ${file.name} [${dims}]`;
-      if(state.onnxLabels.length!==state.onnxExpectedClasses){
-        state.onnxLabels=[];
-        el.onnxModelStatus.textContent+=' · Supply '+state.onnxExpectedClasses+' labels';
-      }
+      state.onnxLabels=[];
+      state.candidateLabel=null;
+      el.onnxModelStatus.textContent+=' · Supply '+state.onnxExpectedClasses+' labels';
       showToast(el.onnxModelStatus.textContent);
       await exclusive(() => old?.release?.());
     } catch (err) {
+      if(version!==loadVersion)return;
       el.onnxModelStatus.textContent = `Load failed: ${err.message}`;
       showToast("Failed to load .onnx model");
     }
@@ -1746,12 +2083,20 @@
 
   async function loadOnnxLabelsFile(file) {
     try {
+      const target=state.onnxSession;
       const parsed = JSON.parse(await file.text());
+      if(target!==state.onnxSession)throw Error('Model changed. Select labels again.');
       if (!Array.isArray(parsed) || !parsed.every((s) => typeof s === "string")) {
         throw new Error("Labels JSON must be an array of strings.");
       }
       if(state.onnxExpectedClasses && parsed.length!==state.onnxExpectedClasses)
         throw Error('Expected '+state.onnxExpectedClasses+' labels, received '+parsed.length);
+      if(state.onnxShape[2]===63){
+        validateCTC([],parsed,0);
+        if(parsed.slice(1).some(ch=>!ch.trim()&&ch!==' '))throw Error('Invalid CTC character');
+      }
+      if(new Set(parsed).size!==parsed.length || parsed.some(v=>!v.length && state.onnxShape[2]!==63))
+        throw Error('Use unique labels');
       state.onnxLabels = parsed;
       el.onnxModelStatus.textContent=el.onnxModelStatus.textContent?.split(' · Supply')[0]??'';
       showToast(`Loaded ${parsed.length} ONNX class labels`);
@@ -1773,8 +2118,11 @@
       showToast("Speech synthesis not supported in this browser");
       return;
     }
+    const voice=window.speechSynthesis.getVoices().find(v=>v.localService && /^en/i.test(v.lang));
+    if(!voice)return showToast('Local English voice unavailable. Use the text display.');
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(clean);
+    utter.voice=voice;
     utter.rate = 0.98;
     window.speechSynthesis.speak(utter);
   }
@@ -1796,6 +2144,13 @@
     }
 
     partnerRecognizer = new SpeechRec();
+    if(!('processLocally' in partnerRecognizer)){
+      showToast('Local speech recognition unavailable. Type your reply.');
+      el.partnerReplyBox.focus();
+      return;
+    }
+    partnerRecognizer.processLocally=true;
+    if(partnerRecognizer.processLocally!==true)return;
     partnerRecognizer.lang = "en-US";
     partnerRecognizer.interimResults = true;
     partnerRecognizer.continuous = false;
@@ -1819,7 +2174,8 @@
       partnerListening = false;
       el.btnPartnerMic.textContent = "Start Mic Reply";
     };
-    partnerRecognizer.start();
+    try { partnerRecognizer.start(); }
+    catch { showToast('Local microphone unavailable. Type your reply.'); }
   }
 
   function escapeHtml(str) {
@@ -1966,6 +2322,7 @@
     });
     el.onnxLabelsInput.addEventListener("change", (e) => {
       if (e.target.files && e.target.files[0]) loadOnnxLabelsFile(e.target.files[0]);
+      e.target.value='';
     });
 
     el.confGateSlider.addEventListener("input", () => {
@@ -1974,6 +2331,7 @@
     });
     ui('handPreference').onchange=e=>{
       state.dominantHand=e.target.value;
+      if(state.isRecordingTake)state.recordedFrames=[];
       state.side=null;
       state.frameBuffer.length=state.indexTrail.length=state.pinkyTrail.length=0;
       state.candidateLabel=null;
@@ -2011,7 +2369,7 @@
   // Separate tracking buffers keep clip analysis out of the live transcript.
   const ui = id => document.getElementById(id);
   function clipReader() {
-    const session = {...state, wasDual:false, observedAt:null, dropout:false, lastCommittedType:null, frameBuffer:[], indexTrail:[], pinkyTrail:[],v6Buffer:[],side:null,
+    const session = {...state, wasDual:false, observedAt:null, wasDual:false, dropout:false, lastCommittedType:null, frameBuffer:[], indexTrail:[], pinkyTrail:[],v6Buffer:[],side:null,
       nmm:{browRaise:false,browFurrow:false,headShake:false,headNod:false,noseXHistory:[],noseYHistory:[]}};
     const engine = makeEngine(session);
     return async (results,time) => {
@@ -2134,9 +2492,44 @@
     return Number((100*row[b.length]/a.length).toFixed(2));
   }
 
+  function stepTime(time,direction,rate,duration){
+    return Math.min(duration,Math.max(0,(Math.round(time*rate)+direction)/rate));
+  }
+
+  async function primeVideo(video){
+    try { await video.play(); } catch { /* Manual playback may be required. */ }
+    finally { video.pause(); }
+  }
+
   function setupLab(){
     const video=ui('clip'),file=ui('clipFile'),scan=ui('scan'),stop=ui('cancelScan');
     let url, cancelled=false, rows=[], hits=[], fps, replayEnd=null;
+    const markers=ui('timeline');
+    function step(direction){
+      if(!Number.isFinite(video.duration)||!stop.disabled)return;
+      video.pause();
+      replayEnd=null;
+      video.currentTime=stepTime(video.currentTime,direction,Number(ui('rate').value),video.duration);
+    }
+    ui('prevFrame').onclick=()=>step(-1);
+    ui('nextFrame').onclick=()=>step(1);
+    video.onkeydown=ui('reviewTools').onkeydown=e=>{
+      if(e.target?.tagName==='INPUT')return;
+      if(e.key!=='ArrowLeft' && e.key!=='ArrowRight')return;
+      e.preventDefault();
+      step(e.key==='ArrowLeft'?-1:1);
+    };
+    for(const [button,field] of [['trimStart','fromSec'],['trimEnd','toSec']]){
+      ui(button).onclick=()=>{ui(field).value=video.currentTime.toFixed(3);};
+    }
+    ui('playTrim').onclick=()=>{
+      const start=ui('fromSec').valueAsNumber,end=ui('toSec').valueAsNumber;
+      if(!(start>=0 && end>start && end<=video.duration+.001))return report('Choose a valid start and end.');
+      replayEnd=end;
+      video.currentTime=start;
+      video.playbackRate=1;
+      video.play().catch(()=>report('Tap Play to preview.'));
+    };
     const report=s=>ui('report').textContent=s;
     function compare(){
       const rates={};
@@ -2162,7 +2555,7 @@
       if(!file.files.length)return;
       if(url)URL.revokeObjectURL(url);
       rows=[];hits=[];replayEnd=null;
-      ui('matches').replaceChildren();
+      ui('matches').replaceChildren();markers.replaceChildren();
       for(const k of ['draft','pixel','truth','signName','fromSec','toSec'])ui(k).value='';
       ui('learnStatus').textContent='';
       compare();scan.disabled=ui('learn').disabled=ui('saveLab').disabled=true;
@@ -2177,11 +2570,12 @@
       if(!LABEL_REGEX.test(name))return say('Enter a short English label.');
       if(!(start>=0 && end>start && end<=Math.min(video.duration,rows.length/fps)+.001 && end-start<=4))
         return say('Choose up to 4 seconds within the scanned portion.');
-      const selected=rows.filter(r=>r.time>=start && r.time<end);
-      const features=selected.filter(r=>r.hands&&r.feature).map(r=>r.feature);
-      if(features.length<4 || features.length<selected.length*.7)
-        return say('Too few tracked frames. Try a clearer interval or higher sample rate.');
-      const takes=[...(state.customSigns[name]?.takes||[]),flattenFrameBuffer(features)];
+      const selected=rows.filter(r=>r.time>=start && r.time<=end);
+      const features=selected.filter(r=>r.hands&&r.feature).map(r=>({ms:r.time*1000,feat:r.feature}));
+      const flat=resampleSequence(features);
+      if(!flat || end-features.at(-1).ms/1000>.15 || features.length<selected.length*.7)
+        return say('Use 12 or 24 fps with at least 1.15 s of tracking and no gap over 150 ms.');
+      const takes=[...(state.customSigns[name]?.takes||[]),flat];
       await saveSignToDB({label:name,takes,updatedAt:Date.now()});
       say('Added '+name+' • take '+takes.length+' to this session. Test with a different recording.');
     };
@@ -2197,12 +2591,15 @@
       if(state.camRunning || state.isRecordingTake){report('Stop camera and recording first.');return;}
       const previous=el.btnStartCam.disabled;
       el.btnStartCam.disabled=scan.disabled=file.disabled=ui('rate').disabled=ui('learn').disabled=ui('saveLab').disabled=true;
+      ui('reviewTools').disabled=true;
+      el.onnxFileInput.disabled=el.onnxLabelsInput.disabled=true;
       cancelled=false;stop.disabled=false;video.pause();video.controls=false;replayEnd=null;
-      fps=Number(ui('rate').value);rows=[];hits=[];ui('matches').replaceChildren();
+      fps=Number(ui('rate').value);rows=[];hits=[];ui('matches').replaceChildren();markers.replaceChildren();
       const count=Math.ceil(video.duration*fps);
       ui('done').value=0;report('Loading motion tracking…');
       let tracker;
       try{
+        await primeVideo(video);
         tracker=new Holistic({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/'+f});
         tracker.setOptions({modelComplexity:state.liteMode?0:1,smoothLandmarks:true,enableSegmentation:false,
           refineFaceLandmarks:false,minDetectionConfidence:.55,minTrackingConfidence:.55});
@@ -2230,6 +2627,13 @@
             video.play().catch(()=>report('Tap Play to review the selected moment.'));
           };
           ui('matches').append(btn);
+          const marker=document.createElement('button');
+          marker.style.left=100*h.start/video.duration+'%';
+          marker.style.width=100*(h.end-h.start)/video.duration+'%';
+          marker.title=btn.textContent;
+          marker.setAttribute('aria-label',btn.textContent);
+          marker.onclick=btn.onclick;
+          markers.append(marker);
         }
         report((cancelled?'Partial scan. ':'')+rows.filter(r=>r.hands).length+'/'+rows.length+
           ' frames observed • '+rows.filter(r=>!r.hands&&(r.leftMask||r.rightMask)).length+
@@ -2237,6 +2641,8 @@
         ui('learn').disabled=ui('saveLab').disabled=!rows.length;
       }catch(err){console.warn(err);report('Scan failed. Check model access, WebGL and video format, then retry.');}
       finally{
+        ui('reviewTools').disabled=false;
+        el.onnxFileInput.disabled=el.onnxLabelsInput.disabled=false;
         stop.disabled=true;
         try{await tracker?.close();}catch{}
         video.controls=true;video.currentTime=0;
@@ -2261,5 +2667,6 @@
   }
   el.btnComplexity.textContent = state.liteMode ? "Lite Mode" : "High Detail";
   bindEvents();
+  restorePersonal();
   loadCustomSignsFromDB();
 })();
