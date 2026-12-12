@@ -7,8 +7,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ASL Studio" />
   <meta name="theme-color" content="#0b101b" />
-  <title>ASL Live Caption Studio v7.2 — Mobile &amp; iOS Safari</title>
-  <link rel="stylesheet" href="style.css" />
+  <title>ASL Live Caption Studio v7.3 — Mobile &amp; iOS Safari</title>
+  <link rel="stylesheet" href="style.css?v=73" />
 
   <!-- MediaPipe Holistic & TensorFlow.js / ONNX Runtime Web -->
   <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js" crossorigin="anonymous"></script>
@@ -24,7 +24,7 @@
   <!-- Top App Header -->
   <header class="app-header">
     <div class="brand-group">
-      <div class="brand-badge">ASL v7.2</div>
+      <div class="brand-badge">ASL v7.3</div>
       <div>
         <h1>ASL Live Caption Studio</h1>
         <p class="subtitle">Holistic Motion AI &bull; On-device processing</p>
@@ -165,6 +165,7 @@
             <button class="seg-btn active" data-mode="AUTO">Auto (1H + 2H)</button>
             <button class="seg-btn" data-mode="LETTERS">Letters</button>
             <button class="seg-btn" data-mode="NUMBERS">Numbers</button>
+            <button class="seg-btn" data-mode="PERSONAL">My signs</button>
           </div>
           <label class="accuracy-badge">Signing hand <select id="handPreference"><option value="AUTO">Auto</option><option value="LEFT">Left</option><option value="RIGHT">Right</option></select></label>
           <div class="accuracy-badge" id="validatedAccuracyBadge" title="Measured from your Practice Test sessions">
@@ -173,6 +174,7 @@
         </div>
       </div>
 
+      <div class="expression-line" id="faceCues">Camera expressions · waiting for face</div>
       <!-- Uncertain Word Approval Queue & Non-Destructive Auto-Fix -->
       <div class="queue-card" id="reviewQueueCard">
         <div class="queue-header">
@@ -188,10 +190,38 @@
       <div class="caption-card">
         <div class="caption-block">
           <div class="caption-label-row">
-            <label for="glossOutput">RAW ASL GLOSS · READ ONLY</label>
+            <label for="glossOutput">ASL GLOSS</label>
             <span class="pause-timer" id="pauseTimerText">Auto-space ready</span>
           </div>
           <div id="glossOutput" class="gloss-box" contenteditable="false" aria-readonly="true" role="textbox" aria-label="Raw ASL Gloss"></div>
+          <div class="gloss-meta"><span id="glossCount">0 entries</span><button type="button" id="copyGloss" class="btn btn-xs btn-secondary">Copy with expressions</button></div>
+          <div class="expression-line" id="cueTrack"></div>
+          <details class="gloss-tools">
+            <summary>Facial expressions &amp; mouth gestures</summary>
+            <p>Choose cues for the next signs, or mark an earlier phrase. Raised brows can mark a topic or a yes/no question. Lowered brows often accompany WH-questions. Meaning depends on context.</p>
+            <div id="cueChoices" class="gloss-options"></div>
+            <div class="gloss-meta"><span id="cueStatus">Camera cues only</span><button id="resetCues" class="btn btn-xs btn-secondary" type="button">Reset selection</button></div>
+            <div class="gloss-meta"><label>From <input type="number" id="cueFrom" min="1" value="1"></label><label>To <input id="cueTo" type="number" min="1" value="1"></label><button id="applyCues" type="button" class="btn btn-xs btn-secondary">Replace cues</button></div>
+            <p>Count gloss entries from 1, including punctuation. An empty selection clears cues in that range. Cheeks, gaze and mouth gestures MM, CHA and TH are manual.</p>
+          </details>
+          <form id="glossForm" class="gloss-meta">
+            <input class="text-input" id="glossInput" aria-label="Type any gloss or search words" placeholder="Type any gloss or search words…" autocomplete="off">
+            <button class="btn btn-primary" type="submit">Add gloss</button>
+          </form>
+          <details class="gloss-tools" id="wordBank">
+            <summary>Word bank · <span id="wordCount"></span></summary>
+            <div class="gloss-meta"><select id="wordGroup" aria-label="Word category"><option value="">All words</option></select><button id="trainWord" type="button" class="btn btn-secondary btn-xs">Train typed word</button></div>
+            <p>Tap a word to add it. To teach the camera a new sign, type its label above and choose Train typed word. Use My signs to match your recordings.</p>
+            <div id="wordList" class="gloss-options"></div>
+            <button type="button" class="btn btn-secondary btn-xs" id="moreWords">More words</button>
+          </details>
+          <details class="gloss-tools" id="alphabet" open>
+            <summary>Fingerspell A–Z</summary>
+            <div id="letterKeys" aria-label="Fingerspelling keyboard"></div>
+            <div class="gloss-meta"><button id="letterSpace" class="btn btn-xs btn-secondary" type="button">Space</button><button id="letterDelete" class="btn btn-xs btn-secondary" type="button">Delete letter</button></div>
+            <p>Tap letters to spell any name or word. For camera suggestions, choose Letters. Move your pinky for J and your index finger for Z. Check similar handshapes in the review queue.</p>
+          </details>
+
         </div>
 
         <div class="caption-block">
@@ -398,6 +428,6 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="script.js"></script>
+  <script src="script.js?v=73"></script>
 </body>
 </html>
