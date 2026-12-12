@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v7.1 — Mobile & iOS Safari Edition
+   ASL Live Caption Studio v7.3 — Mobile & iOS Safari Edition
    ========================================================================== */
 
 :root {
@@ -1076,3 +1076,27 @@ html, body {
   margin: 0; padding: 0; min-height: 0; border-radius: .25rem; border: 1px solid #082b31; background: #65dfc3; }
 #timeline button:focus-visible, #reviewTools :focus-visible { outline: 3px solid white; outline-offset: -3px; }
 #validation { display: block; white-space: pre-line; overflow-wrap: anywhere; line-height: 1.65; margin: 1rem 0; color: #a7eedb; }
+
+/* v7.3 gloss workspace */
+.gloss-meta, .gloss-options {display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:10px;}
+.gloss-meta {justify-content:space-between;color:var(--text-secondary);font-size:.82rem;}
+#glossInput {min-width:0;flex:1 1 155px;}
+.gloss-tools {margin-top:10px; padding:10px 12px; background:#101b2e; border:1px solid #30425d; border-radius:12px;}
+.gloss-tools summary {font-size:.9rem; font-weight:650;cursor:pointer;color:#e3efff;}
+.gloss-tools p {font-size:.81rem;line-height:1.55;color:#b3c5db;margin-top:9px;}
+#wordCount {color:#78d4fc;}
+.gloss-tools input,.gloss-tools select,#letterKeys button,.gloss-options button {
+  font:inherit;color:#daf0ff;background:#1a2b44;border:1px solid #375379;border-radius:8px;padding:8px;min-height:38px;}
+.gloss-tools input {width:4.6em;}
+.gloss-options button {font-size:.78rem;overflow-wrap:anywhere;cursor:pointer;}
+#letterKeys {margin-top:12px;display:grid;gap:5px;grid-template-columns:repeat(13,minmax(0,1fr));}
+#letterKeys button {padding:3px;font-size:.92rem;cursor:pointer;min-height:42px;font-weight:650;}
+#letterKeys button:hover,.gloss-options button:hover,.gloss-options button[aria-pressed=true] {background:#83e2d0;color:#0b2133;}
+.expression-line {font-size:.86rem;line-height:1.55;background:#0d292e;color:#a6f1dc;padding:9px 12px;border-radius:9px;}
+#cueTrack {margin-top:8px;}
+#cueTrack,.gloss-box,.queue-chips {max-height:12rem;overflow:auto;overflow-wrap:anywhere;}
+#moreWords {margin-top:10px;}
+#moreWords[hidden]{display:none;}
+.caption-card {container-type:inline-size;}
+@container (max-width:535px) {#letterKeys {grid-template-columns:repeat(7,minmax(0,1fr));}}
+.segmented-control { flex-wrap:wrap; }
