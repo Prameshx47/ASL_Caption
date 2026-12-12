@@ -9,7 +9,7 @@ function load(now=()=>1000,overrides={}){
   Object.assign(box,overrides);
   const code=src.slice(0,src.indexOf('  // Boot')).replace("if(ui('lab'))setupLab();",'')
     .replace('drawHolisticSkeleton(ctx, canvas.width, canvas.height, results);','');
-  vm.runInNewContext(code+'globalThis.api={LETTERS,bankWords,getPracticePool,addGloss,commitSignToken,editCueRange,expressionText,measureFace,cuesOf,undoLastAction,relativeBeamMass,handFeatures129,BASE_DICTIONARY,lexiconTrie,prefixBonus,agreeLetters,alignSymbols,speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
+  vm.runInNewContext(code+'globalThis.api={practiceSteps,lessons,lessonTokens,cueMatch,startCalibration,sampleFace,LETTERS,bankWords,getPracticePool,addGloss,commitSignToken,editCueRange,expressionText,measureFace,cuesOf,undoLastAction,relativeBeamMass,handFeatures129,BASE_DICTIONARY,lexiconTrie,prefixBonus,agreeLetters,alignSymbols,speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
   return box.api;
 }
 const hand=(x=.5)=>Array.from({length:21},(_,i)=>({x:x+i*.003,y:.5-i*.003,z:0}));
@@ -724,4 +724,41 @@ test('face-relative word candidates require real face anchors in the input',()=>
   f[13]={x:.51,y:.35,z:0};
   for(const i of [4,8,12,16,20])h[i]=f[13];
   assert.equal(anchoredWord(h,f),'EAT');
+});
+
+test('v8 spelling preserves repeats and supports all 26 letters',()=>{
+  const a=load();
+  assert.equal(a.practiceSteps(a.LETTERS).map(s=>s[0]).join(''),a.LETTERS);
+  assert.equal(a.practiceSteps("Book-Jazz").map(s=>s[0]).join(''),'BOOKJAZZ');
+  assert.equal(a.practiceSteps('123').length,0);
+  assert.equal(a.cueMatch(['Z','letter'],{},'J'),false);
+  assert.equal(a.cueMatch(['J','letter'],{},'J'),true);
+});
+test('v8 practice keeps expression spans separate and requires visible face',()=>{
+  const a=load(),steps=a.lessons[4][2];
+  assert.equal(a.expressionText(a.lessonTokens(steps)),'[Brows raised] (TOMORROW) [Brows lowered] (TIME WHAT)');
+  assert.equal(a.cueMatch(steps[0],{browRaise:true}),false);
+  assert.equal(a.cueMatch(steps[0],{browRaise:true,faceVisible:true}),true);
+  assert.equal(a.cueMatch(steps[1],{browRaise:true,faceVisible:true}),false);
+  assert.equal(a.state.glossTokens.length,0);
+});
+test('v8 neutral face uses valid samples and resists outliers, resets on stop',()=>{
+  const a=load(),n=a.state.nmm;
+  assert.equal(a.startCalibration(n),false);
+  n.faceVisible=true;
+  assert.ok(a.startCalibration(n));
+  a.sampleFace(n,.2,null);
+  a.sampleFace(n,1,1);
+  for(let i=0;i<11;i++)a.sampleFace(n,.2,.3);
+  assert.equal(n.base,.2);
+  assert.equal(n.eyeBase,.3);
+  a.stopActiveStream();
+  assert.equal(a.state.nmm.eyeBase,undefined);
+});
+test('v8 search includes the new categories and removes duplicates',()=>{
+  const a=load(),words=a.bankWords('','');
+  assert.ok(words.length>1000);
+  assert.equal(new Set(words).size,words.length);
+  assert.ok(a.bankWords('Access & advocacy','tactile').includes('TACTILE'));
+  assert.ok(a.bankWords('Campus life','wait').includes('WAITLIST'));
 });
