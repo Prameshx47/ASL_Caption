@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v7.3 — Mobile & iOS Safari Edition
+   ASL Live Caption Studio v8.0 — Mobile & iOS Safari Edition
    ========================================================================== */
 
 :root {
@@ -1100,3 +1100,14 @@ html, body {
 .caption-card {container-type:inline-size;}
 @container (max-width:535px) {#letterKeys {grid-template-columns:repeat(7,minmax(0,1fr));}}
 .segmented-control { flex-wrap:wrap; }
+
+#coach {margin:10px 0;min-width:0;}
+#coach select {max-width:100%;}
+#coach a {display:inline-block;color:#87dbff;padding:6px;}
+#coach [hidden] {display:none;}
+#spellTarget {min-width:0;flex:1 1 10rem;}
+.practice-card {margin-top:12px;padding:16px;background:#0a1424;border-radius:10px;text-align:center;overflow-wrap:anywhere;line-height:1.5;}
+#coachTarget {display:block;color:#a6f1dc;font-size:1.55rem;letter-spacing:.05em;margin:10px 0;}
+#coachPhrase,#coachStatus {color:#bbcee5;font-size:.88rem;}
+#coachStatus {margin-top:8px;}
+#coachStatus.seen {color:#81f3cc;font-weight:700;}
