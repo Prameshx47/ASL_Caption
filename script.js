@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v7.1 — Mobile & iOS Safari Engine
+   ASL Live Caption Studio v7.2 — Mobile & iOS Safari Engine
    - MediaPipe Holistic (Face, Upper-Body Pose, & Dual Hands)
    - 24-Frame x 64-Float Temporal Motion Sequences (DTW + TF.js 1D-CNN + ONNX)
    - Release-Locked Finite State Machine (IDLE -> DETECTING -> COMMITTED -> WAIT_FOR_RELEASE)
@@ -181,7 +181,9 @@
     if(!input.domHand)return false;
     const f=input.feat;
     let energy=0;
-    for(let i=3;i<24;i++)energy+=f[i]*f[i];
+    const h=input.domHand,scale=Math.max(.04,dist3(h[0],h[9]));
+    for(const [tip,mcp] of [[4,2],[8,5],[12,9],[16,13],[20,17]])
+      energy+=(dist3(h[tip],h[mcp])/scale)**2;
     const previous=frames.at(-2);
     const speed=previous?Math.hypot(f[48]-previous.feat[48],f[49]-previous.feat[49])*
       1000/Math.max(1,frames.at(-1).ms-previous.ms):0;
@@ -203,7 +205,112 @@
       sorted[0]-(sorted[1]??0)<.15 || entropy>.55;
   }
 
-  function decodeCTC(output,vocab){
+  const isCTC=width=>width===63 || width===129;
+
+  // The canonical XYZ stream has already been resampled onto the 50 ms grid.
+  function handFeatures129(xyz){
+    if(!xyz.length || xyz.length%63)throw Error('Expected 21 XYZ points per step');
+    const result=new Float32Array(xyz.length/63*129);
+    for(let i=0,j=0;i<xyz.length;i+=63,j+=129){
+      for(let k=0;k<63;k++){
+        result[j+k]=xyz[i+k];
+        if(i)result[j+63+k]=xyz[i+k]-xyz[i-63+k];
+      }
+      const [ax,ay,az]=xyz.subarray(i+15,i+18);
+      const [bx,by,bz]=xyz.subarray(i+51,i+54);
+      const normal=[ay*bz-az*by,az*bx-ax*bz,ax*by-ay*bx];
+      const norm=Math.hypot(...normal);
+      if(norm>1e-8)result.set(normal.map(x=>x/norm),j+126);
+    }
+    return result;
+  }
+
+  function lexiconTrie(words){
+    const root=new Map();
+    for(const word of words){
+      let node=root;
+      for(const ch of word.toUpperCase()){
+        if(!node.has(ch))node.set(ch,new Map());
+        node=node.get(ch);
+      }
+    }
+    return root;
+  }
+
+  function prefixBonus(text,trie){
+    if(!trie)return 0;
+    const word=text.slice(text.lastIndexOf(' ')+1).toUpperCase();
+    if(!word)return 0;
+    let node=trie;
+    for(const ch of word){
+      node=node.get(ch);
+      if(!node)return 0;
+    }
+    return .3;
+  }
+
+  // Recover the most likely time span of each symbol for the selected beam.
+  // Blank states between identical symbols are mandatory.
+  function alignSymbols(rows,vocab,text){
+    const ids=[0];
+    for(const ch of text)ids.push(vocab.indexOf(ch),0);
+    const path=[];
+    let cost=ids.map((_,i)=>i===0?0:-Infinity);
+    for(const row of rows){
+      const prev=[];
+      cost=ids.map((id,i)=>{
+        let k=i;
+        if(i && cost[i-1]>cost[k])k=i-1;
+        if(i>=2 && id && id!==ids[i-2] && cost[i-2]>cost[k])k=i-2;
+        prev.push(k);
+        return cost[k]+row[id];
+      });
+      path.push(prev);
+    }
+    let k=cost.at(-1)>cost.at(-2)?ids.length-1:ids.length-2;
+    const spans=Array.from(text,ch=>({ch,lo:Infinity,hi:0}));
+    for(let i=rows.length-1;i>=0;i--){
+      if(k%2){
+        const span=spans[(k-1)/2];
+        span.lo=i/rows.length;
+        span.hi=Math.max(span.hi,(i+1)/rows.length);
+      }
+      k=path[i][k];
+    }
+    return spans;
+  }
+
+  // Local Agreement-2 on the overlapping part of successive windows.
+  // A symbol's absolute interval distinguishes a hold from a second occurrence.
+  function agreeLetters(stream,spans,end,duration){
+    if(end===stream.end)return '';
+    const start=end-duration;
+    if(end<stream.end || start>=stream.end)stream.until=-Infinity;
+    const current=spans.map(({ch,lo,hi})=>({ch,start:start+lo*duration,end:start+hi*duration}));
+    const prior=(stream.previous||[]).filter(p=>p.end>start);
+    let added='';
+    if(end>stream.end && start<stream.end){
+      let i=0;
+      for(const token of current){
+        if(token.start>=stream.end)break;
+        while(i<prior.length && prior[i].end<=token.start && prior[i].end<=stream.until)i++;
+        const old=prior[i++];
+        if(!old || old.ch!==token.ch || token.start>=old.end || token.end<=old.start)break;
+        if(token.start>=(stream.until??-Infinity))added+=token.ch;
+        stream.until=Math.max(stream.until??-Infinity,token.end);
+      }
+    }
+    stream.previous=current;
+    stream.end=end;
+    return added;
+  }
+
+  function relativeBeamMass(beams){
+    const maxLp=Math.max(...beams.map(b=>b.logProb));
+    return distribution(beams.map(b=>Math.exp(b.logProb-maxLp)));
+  }
+
+  function decodeCTC(output,vocab,trie=null){
     const [batch,time,width]=output.dims;
     if(output.dims.length!==3||batch!==1||width!==vocab.length||time<1||
        output.data.length!==time*width)throw Error('Invalid CTC output');
@@ -214,16 +321,17 @@
       const norm=max+Math.log(row.reduce((sum,x)=>sum+Math.exp(x-max),0));
       rows.push(row.map(x=>x-norm));
     }
-    const beams=ctcPrefixBeamDecode(rows,vocab);
+    const beams=ctcPrefixBeamDecode(rows,vocab,{trie});
     const best=beams[0];
     if(!best?.text.trim())return null;
-    const masses=beams.map(b=>Math.exp(b.logProb));
-    const relative=distribution(masses);
+    const relative=relativeBeamMass(beams);
     const score=Math.exp(best.logProb/time);
     if(uncertain(relative)||score<.75)return null;
-    return {label:best.text,type:'LETTER',source:'CTC spelling',confidence:score,
+    const result={label:best.text,type:'LETTER',source:'CTC spelling',confidence:score,
       margin:relative[0]-(relative[1]??0),uncertainFlags:['NAME'],
       top3:beams.slice(0,3).map((b,i)=>({label:b.text||'blank',score:relative[i],source:'CTC'}))};
+    Object.defineProperty(result,'spans',{value:alignSymbols(rows,vocab,best.text)});
+    return result;
   }
 
   // Application State
@@ -491,6 +599,7 @@
   // ==========================================================================
   function stopActiveStream() {
     state.generation++;
+    state.spelling={};
     state.activeFrame?.cancel?.();
     state.activeFrame?.finish();
     state.activeFrame=null;
@@ -569,7 +678,8 @@
       const timeout=new Promise((_,reject)=>{
         timer=setTimeout(()=>reject(Error('Tracking timed out')),3000);
       });
-      const sent=state.holistic.send({image:el.webcam});
+      const sent=Promise.resolve(state.holistic.send({image:el.webcam}));
+      sent.catch(()=>{});
       const checked=completed.then(error=>{if(error)throw error;});
       await Promise.race([Promise.all([sent,checked]),timeout,cancellation]);
     } catch(error){
@@ -760,6 +870,7 @@
       state.side=null;
       if(state.isRecordingTake)state.recordedFrames=[];
       state.wasDual=false;
+      state.spelling={};
       state.frameBuffer.length=state.indexTrail.length=state.pinkyTrail.length=0;
       state.candidateLabel=null;
       state.candidateStartTime=0;
@@ -1122,7 +1233,7 @@
 
   async function classifyWithModelsAndRules(holisticOut) {
     const dims=state.onnxShape;
-    const ctc=dims[2]===63 && state.recognitionMode==='LETTERS' && state.onnxSession;
+    const ctc=isCTC(dims[2]) && state.recognitionMode==='LETTERS' && state.onnxSession;
     let candidates=classifyHeuristicASL(holisticOut.domHand,holisticOut.secHand,holisticOut.bodyZone);
     const flatSeq=resampleSequence(state.frameBuffer);
     if(flatSeq && !ctc){
@@ -1137,7 +1248,6 @@
             return state.tfModel.predict(input).dataSync();
           });
           const calibrated=distribution(Array.from(probs),state.temperature);
-          if(uncertain(calibrated) && state.recognitionMode==='AUTO' && !state.onnxSession)return null;
           if(!uncertain(calibrated))for (let i = 0; i < state.tfLabels.length; i++) {
             candidates.push({
               label: state.tfLabels[i],
@@ -1154,11 +1264,12 @@
     }
     const active=activePose(holisticOut,state.frameBuffer);
     const session=state.onnxSession,labels=state.onnxLabels;
-    if(session && (ctc||dims[2]!==63)){
+    if(session && (ctc||!isCTC(dims[2]))){
       const [_,steps,width]=dims;
       const frames=width===161?state.v6Buffer:state.frameBuffer;
       const field=width===161?'f':ctc?'hand':'feat';
-      let data=resampleSequence(frames,steps,width,field);
+      let data=resampleSequence(frames,steps,ctc?63:width,field);
+      if(data && width===129)data=handFeatures129(data);
       const ready=!!data;
       // Keep the legacy early inference cadence but discard padded predictions.
       if(!ready&&!ctc&&frames.length>=(width===161?steps:12))
@@ -1169,7 +1280,7 @@
         const outputs=await (session.worker?run():exclusive(run));
         if(session!==state.onnxSession || labels!==state.onnxLabels)return null;
         const out=outputs[session.outputNames[0]];
-        if(ctc)return active&&labels.length?decodeCTC(out,labels):null;
+        if(ctc)return active&&labels.length?decodeCTC(out,labels,state.lexicon):null;
         if(ready && labels.length===out.data.length){
           const logits=Array.from(out.data);
           const max=Math.max(...logits);
@@ -1220,7 +1331,7 @@
     const uncertainFlags=[];
     if(top.type==='NUMBER'||/^\d+$/.test(top.label))uncertainFlags.push('NUMBER');
     if(state.nmm.headShake)uncertainFlags.push('NEGATION');
-    if(margin<.08)uncertainFlags.push('CLOSE_ALTERNATIVE');
+    if(margin<.22)uncertainFlags.push('CLOSE_ALTERNATIVE');
     const marginBonus = Math.min(0.10, Math.max(0, (top.score - runnerUpScore) * 0.5));
     const calibratedConf = Math.max(0, Math.min(0.99, top.score * 0.92 + marginBonus));
 
@@ -1344,6 +1455,7 @@
     let pred;
     try { pred=await classifyWithModelsAndRules(holisticOut); }
     catch(error){
+      if(error?.message==='Superseded frame')return;
       console.warn('Inference skipped',error);
       if(generation===state.generation){state.candidateLabel=null;el.liveSignSource.textContent='Inference unavailable';}
       return;
@@ -1354,6 +1466,7 @@
       ...pred.uncertainFlags.map(f=>'Verify '+f.toLowerCase().replaceAll('_',' '))
     ].join(' · ') : '';
     if (!pred) {
+      if(state.spelling)state.spelling.previous=[];
       state.candidateLabel=null;
       state.candidateStartTime=0;
       if(state.fsmState==='WAIT_FOR_RELEASE'){
@@ -1375,6 +1488,19 @@
     el.liveSignLabel.textContent = pred.label;
     el.liveSignSource.textContent = pred.source;
     el.liveConfidenceText.textContent = `Ranking score: ${confPct}%`;
+
+    if(pred.spans && !state.practiceActive){
+      const fresh=agreeLetters(state.spelling??={},pred.spans,now,state.onnxShape[1]*50);
+      state.candidateLabel=null;
+      state.candidateStartTime=0;
+      setFsmState('DETECTING');
+      el.holdProgressBar.style.width=fresh?'100%':'50%';
+      for(const letter of fresh){
+        if(letter===' ')insertWordBoundary();
+        else handleRecognizedSign({...pred,label:letter});
+      }
+      return;
+    }
 
     // Release-Lock Check: if same sign is still held after commit, stay locked until changed or dropped
     if (state.fsmState === "WAIT_FOR_RELEASE") {
@@ -2036,7 +2162,7 @@
   }
 
   function modelShape(schema,t){
-    if(schema==='63'&&Number.isInteger(t)&&t>=4&&t<=256)return [1,t,63];
+    if(['63','129'].includes(schema)&&Number.isInteger(t)&&t>=4&&t<=256)return [1,t,Number(schema)];
     if(schema==='64')return [1,24,64];
     if(schema!=='161'||!Number.isInteger(t)||t<4||t>256)throw Error('Select 4–256 time steps');
     return [1,t,161];
@@ -2058,7 +2184,7 @@
         if(session.inputNames.length!==1 || session.outputNames.length!==1)throw Error('Expected one input and one output');
         const test=new ort.Tensor('float32',new Float32Array(dims[1]*dims[2]),dims);
         const out=(await exclusive(() => session.run({[session.inputNames[0]]:test})))[session.outputNames[0]];
-        const ctc=dims[2]===63;
+        const ctc=isCTC(dims[2]);
         if(out.dims.length!==(ctc?3:2)||out.dims[0]!==1||out.dims.at(-1)<2||
            (ctc&&out.dims[1]<1)||!out.data.every(Number.isFinite))
           throw Error(ctc?'Expected [1,time,vocabulary]':'Expected [1,classes]');
@@ -2066,6 +2192,7 @@
         state.onnxExpectedClasses=out.dims.at(-1);
       } catch(error){await session.release?.();throw error;}
       const old=state.onnxSession;
+      state.spelling={};
       state.onnxSession=session;
       state.onnxShape=dims;
       el.onnxModelStatus.textContent = `Loaded: ${file.name} [${dims}]`;
@@ -2091,12 +2218,13 @@
       }
       if(state.onnxExpectedClasses && parsed.length!==state.onnxExpectedClasses)
         throw Error('Expected '+state.onnxExpectedClasses+' labels, received '+parsed.length);
-      if(state.onnxShape[2]===63){
+      if(isCTC(state.onnxShape[2])){
         validateCTC([],parsed,0);
         if(parsed.slice(1).some(ch=>!ch.trim()&&ch!==' '))throw Error('Invalid CTC character');
       }
-      if(new Set(parsed).size!==parsed.length || parsed.some(v=>!v.length && state.onnxShape[2]!==63))
+      if(new Set(parsed).size!==parsed.length || parsed.some(v=>!v.length && !isCTC(state.onnxShape[2])))
         throw Error('Use unique labels');
+      state.spelling={};
       state.onnxLabels = parsed;
       el.onnxModelStatus.textContent=el.onnxModelStatus.textContent?.split(' · Supply')[0]??'';
       showToast(`Loaded ${parsed.length} ONNX class labels`);
@@ -2108,6 +2236,15 @@
   // ==========================================================================
   // 10. Speech Synthesis & Web Speech API Partner Microphone
   // ==========================================================================
+  let localVoice;
+  function warmVoices(){
+    localVoice=window.speechSynthesis.getVoices().find(v=>v.localService && /^en/i.test(v.lang));
+    return localVoice;
+  }
+  if(window.speechSynthesis){
+    warmVoices();
+    window.speechSynthesis.onvoiceschanged=warmVoices;
+  }
   function speakText(text) {
     const clean = (text || "").trim();
     if (!clean) {
@@ -2118,7 +2255,7 @@
       showToast("Speech synthesis not supported in this browser");
       return;
     }
-    const voice=window.speechSynthesis.getVoices().find(v=>v.localService && /^en/i.test(v.lang));
+    const voice=localVoice || warmVoices();
     if(!voice)return showToast('Local English voice unavailable. Use the text display.');
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(clean);
@@ -2196,11 +2333,16 @@
     el.btnHudFlip.addEventListener("click", flipCamera);
     el.btnComplexity.addEventListener("click", toggleComplexity);
 
+    ui('lexicon').onchange=e=>{
+      state.lexicon=e.target.checked?lexiconTrie([...BASE_DICTIONARY,...state.customDictionary]):null;
+      state.spelling={};
+    };
     // Recognition Mode segmented buttons
     document.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
+        state.spelling={};
         state.recognitionMode = btn.getAttribute("data-mode");
         showToast(`Mode: ${state.recognitionMode}`);
       });
@@ -2279,6 +2421,8 @@
     });
 
     const clearTranscript = () => {
+      state.spelling={};
+      state.frameBuffer.length=0;
       pushUndoSnapshot();
       state.glossTokens = [];
       state.reviewQueue = [];
@@ -2333,6 +2477,7 @@
       state.dominantHand=e.target.value;
       if(state.isRecordingTake)state.recordedFrames=[];
       state.side=null;
+      state.spelling={};
       state.frameBuffer.length=state.indexTrail.length=state.pinkyTrail.length=0;
       state.candidateLabel=null;
       state.candidateStartTime=0;
@@ -2345,6 +2490,7 @@
       const w = el.customDictInput.value.trim().toUpperCase();
       if (!w) return;
       state.customDictionary.add(w);
+      if(state.lexicon)state.lexicon=lexiconTrie([...BASE_DICTIONARY,...state.customDictionary]);
       el.customDictInput.value = "";
       showToast(`Added "${w}" to personal dictionary`);
     });
@@ -2416,7 +2562,7 @@
     return Math.round(100*row[b.length]/a.length);
   }
 
-  // Offline decoder utilities only. No trained CTC model is bundled.
+  // CTC decoder. Load compatible local ONNX weights in Letters mode.
   function canonicalizeFingerspellingHand(hand,side='R'){
     if(hand?.length!==21)return null;
     const wrist=hand[0], scale=Math.max(.04,dist3(wrist,hand[9]));
@@ -2448,13 +2594,14 @@
     return text;
   }
 
-  function ctcPrefixBeamDecode(rows,vocab,{blankId=0,beamWidth=5}={}){
+  function ctcPrefixBeamDecode(rows,vocab,{blankId=0,beamWidth=5,trie=null}={}){
     validateCTC(rows,vocab,blankId);
     if(!Number.isInteger(beamWidth)||beamWidth<1)throw Error('Invalid beam width');
     const add=(a,b)=>Math.max(a,b)===-Infinity?-Infinity:
       Math.max(a,b)+Math.log1p(Math.exp(-Math.abs(a-b)));
     const total=pair=>add(pair[0],pair[1]);
     // Track log mass ending in blank and nonblank separately for each prefix.
+    const rank=([text,mass])=>total(mass)+prefixBonus(text,trie);
     let beams=new Map([['',[0,-Infinity]]]);
     for(const row of rows){
       const next=new Map();
@@ -2474,7 +2621,7 @@
           emit(prefix+ch,1,(repeat?mass[0]:sum)+score);
         });
       }
-      beams=new Map([...next].sort((a,b)=>total(b[1])-total(a[1])).slice(0,beamWidth));
+      beams=new Map([...next].sort((a,b)=>rank(b)-rank(a)).slice(0,beamWidth));
     }
     return [...beams].map(([text,mass])=>({text,logProb:total(mass)}));
   }
