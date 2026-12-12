@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v7.0 — Mobile & iOS Safari Edition
+   ASL Live Caption Studio v7.1 — Mobile & iOS Safari Edition
    ========================================================================== */
 
 :root {
@@ -1067,3 +1067,12 @@ html, body {
 #handPreference { font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: .5rem; padding: .4rem; }
 #handPreference option { color: #111; background: white; }
 #ranking { display: block; font-size: .8rem; overflow-wrap: anywhere; }
+
+#reviewTools { min-width: 0; margin: 1rem 0; border: 1px solid #52627e; border-radius: .8rem; }
+#reviewTools legend { padding: 0 .45rem; font-weight: 600; }
+#timeline { position: relative; height: 2rem; border-radius: .5rem; overflow: hidden;
+  background: repeating-linear-gradient(to right,#33425b 0 1px,transparent 1px 10%),#141f33; }
+#timeline button { position: absolute; top: .2rem; bottom: .2rem; min-width: 5px;
+  margin: 0; padding: 0; min-height: 0; border-radius: .25rem; border: 1px solid #082b31; background: #65dfc3; }
+#timeline button:focus-visible, #reviewTools :focus-visible { outline: 3px solid white; outline-offset: -3px; }
+#validation { display: block; white-space: pre-line; overflow-wrap: anywhere; line-height: 1.65; margin: 1rem 0; color: #a7eedb; }
