@@ -409,6 +409,7 @@
   // ==========================================================================
   // 3. 64-Float Holistic Feature Extractor & Non-Manual Markers
   // ==========================================================================
+  function makeEngine(state){
   function dist3(a, b) {
     if (!a || !b) return 0;
     const dx = a.x - b.x;
@@ -848,6 +849,9 @@
   }
 
   // ==========================================================================
+  return {extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer};
+  }
+  const {extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer}=makeEngine(state);
   // 5. Release-Locked Finite State Machine & Frame Pipeline
   // ==========================================================================
   function setFsmState(next) {
@@ -1801,6 +1805,181 @@
     });
   }
 
+  // Separate tracking buffers keep clip analysis out of the live transcript.
+  const ui = id => document.getElementById(id);
+  function clipReader() {
+    const session = {...state, lastCommittedType:null, frameBuffer:[], wristTrail:[],
+      nmm:{noseXHistory:[],noseYHistory:[]}};
+    const engine = makeEngine(session);
+    return async (results,time) => {
+      const {frameBuffer,wristTrail}=session;
+      const input=engine.extractHolisticFeatureVector(results);
+      if(!input.handCount) {
+        frameBuffer.length=wristTrail.length=0;
+        return {time,hands:0};
+      }
+      frameBuffer.push(input.feat);
+      if(frameBuffer.length>SEQ_LEN) frameBuffer.shift();
+      if(input.domHand) {
+        const {x,y}=input.domHand[8];
+        wristTrail.push({x,y});
+        if(wristTrail.length>20) wristTrail.shift();
+      }
+      const prediction=await engine.classifyWithModelsAndRules(input);
+      const row={time,hands:input.handCount,...prediction};
+      Object.defineProperty(row,'feature',{value:input.feat});
+      return row;
+    };
+  }
+
+  function segments(rows,fps) {
+    const groups=[];
+    for(const r of rows) {
+      if(!r.label) continue;
+      const last=groups.at(-1);
+      if(last && last.label===r.label && r.time-last.end<1.5/fps) {
+        last.end=r.time;
+        last.count++;
+        last.total+=r.confidence;
+      } else groups.push({label:r.label,start:r.time,end:r.time,count:1,total:r.confidence});
+    }
+    return groups.filter(g=>g.count>=Math.max(2,Math.ceil(.16*fps)))
+      .map(g=>({start:g.start,end:g.end,label:g.label,score:Math.round(100*g.total/g.count)}));
+  }
+
+  function wordError(reference,attempt) {
+    const words=s=>s.toLowerCase().match(/[a-z0-9]+(?:['’][a-z0-9]+)*/g)||[];
+    const a=words(reference), b=words(attempt);
+    if(!a.length || !b.length) return null;
+    let row=Array.from({length:b.length+1},(_,i)=>i);
+    for(const token of a) {
+      const next=[row[0]+1];
+      b.forEach((w,i)=>next.push(Math.min(row[i+1]+1,next[i]+1,row[i]+Number(token!==w))));
+      row=next;
+    }
+    return Math.round(100*row[b.length]/a.length);
+  }
+
+  function setupLab(){
+    const video=ui('clip'),file=ui('clipFile'),scan=ui('scan'),stop=ui('cancelScan');
+    let url, cancelled=false, rows=[], hits=[], fps, replayEnd=null;
+    const report=s=>ui('report').textContent=s;
+    function compare(){
+      const rates={};
+      for(const key of ['draft','pixel']) rates[key]=wordError(ui('truth').value,ui(key).value);
+      ui('scores').textContent=['draft','pixel'].map(k=>
+        (k==='draft'?'Reviewed':'Pixel')+' WER · '+(rates[k]===null?'Pending':rates[k]+'%')).join('\n');
+      return rates;
+    }
+    for(const key of ['draft','pixel','truth']){
+      ui(key).maxLength=2000;
+      ui(key).oninput=compare;
+    }
+    compare();
+    video.ontimeupdate=()=>{
+      if(replayEnd!==null && video.currentTime>=replayEnd){video.pause();replayEnd=null;}
+    };
+    video.onloadeddata=()=>{
+      scan.disabled=!(video.duration>0 && video.duration<=60);
+      report(scan.disabled?'Choose a clip up to 60 seconds.':video.duration.toFixed(2)+' seconds • Ready');
+    };
+    video.onerror=()=>{scan.disabled=true;report('Cannot decode this file. Try a browser-compatible MP4.');};
+    file.onchange=()=>{
+      if(!file.files.length)return;
+      if(url)URL.revokeObjectURL(url);
+      rows=[];hits=[];replayEnd=null;
+      ui('matches').replaceChildren();
+      for(const k of ['draft','pixel','truth','signName','fromSec','toSec'])ui(k).value='';
+      ui('learnStatus').textContent='';
+      compare();scan.disabled=ui('learn').disabled=ui('saveLab').disabled=true;
+      ui('done').value=0;
+      video.src=url=URL.createObjectURL(file.files[0]);
+    };
+    stop.onclick=()=>{cancelled=true;report('Stopping after this frame…');};
+    ui('learn').onclick=async()=>{
+      const name=ui('signName').value.trim().toUpperCase();
+      const start=ui('fromSec').valueAsNumber,end=ui('toSec').valueAsNumber;
+      const say=t=>ui('learnStatus').textContent=t;
+      if(!/^[A-Z0-9][A-Z0-9 '-]{0,39}$/.test(name))return say('Enter a short English label.');
+      if(!(start>=0 && end>start && end<=Math.min(video.duration,rows.length/fps)+.001 && end-start<=4))
+        return say('Choose up to 4 seconds within the scanned portion.');
+      const selected=rows.filter(r=>r.time>=start && r.time<end);
+      const features=selected.filter(r=>r.hands).map(r=>r.feature);
+      if(features.length<4 || features.length<selected.length*.7)
+        return say('Too few tracked frames. Try a clearer interval or higher sample rate.');
+      const takes=[...(state.customSigns[name]?.takes||[]),flattenFrameBuffer(features)];
+      await saveSignToDB({label:name,takes,updatedAt:Date.now()});
+      say('Added '+name+' • take '+takes.length+' to this session. Test with a different recording.');
+    };
+    function seek(t){
+      if(video.currentTime===t && video.readyState>=2)return Promise.resolve();
+      return new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>{video.onseeked=null;reject(Error('Seek timed out'));},8000);
+        video.onseeked=()=>{clearTimeout(timer);video.onseeked=null;resolve();};
+        video.currentTime=t;
+      });
+    }
+    scan.onclick=async()=>{
+      if(state.camRunning || state.isRecordingTake){report('Stop camera and recording first.');return;}
+      const previous=el.btnStartCam.disabled;
+      el.btnStartCam.disabled=scan.disabled=file.disabled=ui('rate').disabled=ui('learn').disabled=ui('saveLab').disabled=true;
+      cancelled=false;stop.disabled=false;video.pause();video.controls=false;replayEnd=null;
+      fps=Number(ui('rate').value);rows=[];hits=[];ui('matches').replaceChildren();
+      const count=Math.ceil(video.duration*fps);
+      ui('done').value=0;report('Loading motion tracking…');
+      let tracker;
+      try{
+        tracker=new Holistic({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/holistic/'+f});
+        tracker.setOptions({modelComplexity:1,smoothLandmarks:true,enableSegmentation:false,
+          refineFaceLandmarks:false,minDetectionConfidence:.55,minTrackingConfidence:.55});
+        const read=clipReader();
+        let pending;
+        tracker.onResults(result=>{pending=read(result,rows.length/fps);});
+        for(let i=0;i<count&&!cancelled;i++){
+          await seek(i/fps);
+          pending=null;
+          await tracker.send({image:video});
+          if(!pending)throw Error('No tracker response');
+          rows.push(await pending);
+          ui('done').value=rows.length/count;
+          report('Analyzing frame '+rows.length+' of '+count);
+        }
+        hits=segments(rows,fps);
+        for(const h of hits){
+          const btn=document.createElement('button');
+          btn.textContent=h.start.toFixed(2)+'s · '+h.label+' · '+h.score+'/100';
+          btn.onclick=()=>{
+            ui('fromSec').value=h.start.toFixed(3);
+            ui('toSec').value=Math.min(video.duration,h.end+1/fps).toFixed(3);
+            video.currentTime=Math.max(0,h.start-.25);video.playbackRate=.5;
+            replayEnd=Math.min(video.duration,h.end+.35);
+            video.play().catch(()=>report('Tap Play to review the selected moment.'));
+          };
+          ui('matches').append(btn);
+        }
+        report((cancelled?'Partial scan. ':'')+rows.filter(r=>r.hands).length+'/'+rows.length+
+          ' frames with hands • '+hits.length+' candidates for review. No automatic translation.');
+        ui('learn').disabled=ui('saveLab').disabled=!rows.length;
+      }catch(err){console.warn(err);report('Scan failed. Check model access, WebGL and video format, then retry.');}
+      finally{
+        stop.disabled=true;
+        try{await tracker?.close();}catch{}
+        video.controls=true;video.currentTime=0;
+        el.btnStartCam.disabled=previous;
+        scan.disabled=file.disabled=ui('rate').disabled=false;
+      }
+    };
+    ui('saveLab').onclick=()=>{
+      const data={fps,duration:video.duration,partial:rows.length<Math.ceil(video.duration*fps),
+        frames:rows,candidates:hits,reviewed:ui('draft').value,pixelManual:ui('pixel').value,
+        reference:ui('truth').value,wordErrorPercent:compare()};
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+      a.download='asl-review.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+    };
+  }
+  if(ui('lab'))setupLab();
+
   // Boot
   if (!window.isSecureContext) {
     el.insecureBanner.classList.remove("hidden");
@@ -1809,3 +1988,4 @@
   bindEvents();
   loadCustomSignsFromDB();
 })();
+
