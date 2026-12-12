@@ -1,9 +1,9 @@
 /* ==========================================================================
-   ASL Live Caption Studio v6.0 — Mobile & iOS Safari Engine
+   ASL Live Caption Studio v7.0 — Mobile & iOS Safari Engine
    - MediaPipe Holistic (Face, Upper-Body Pose, & Dual Hands)
    - 24-Frame x 64-Float Temporal Motion Sequences (DTW + TF.js 1D-CNN + ONNX)
    - Release-Locked Finite State Machine (IDLE -> DETECTING -> COMMITTED -> WAIT_FOR_RELEASE)
-   - Parallel 1-Hand & 2-Hand Auto Mode + Non-Manual Markers ([?], [NEG])
+   - Parallel 1-Hand & 2-Hand Auto Mode + Non-Manual Cues
    - Blind Practice Test & Confusion Matrix + Full-Screen Conversation Mode
    ========================================================================== */
 
@@ -15,6 +15,16 @@
   const DB_NAME = "ASLCaptionStudioV4";
   const DB_STORE = "motionSigns";
 
+  const LABEL_REGEX = /^[A-Z0-9][A-Z0-9 '_-]{0,39}$/;
+  const HAND_DROP_GRACE_MS = 150, NEUTRAL_RELEASE_MS = 250;
+  // Share one queue across live, clip and validation runs, even after a rejection.
+  let inference = Promise.resolve();
+  function exclusive(task) {
+    const result = inference.then(task);
+    inference = result.catch(() => {});
+    return result;
+  }
+
   // Application State
   const state = {
     camRunning: false,
@@ -22,7 +32,9 @@
     stream: null,
     holistic: null,
     rafId: null,
-    isProcessingFrame: false,
+    isProcessingFrame: false, generation: 0, dominantHand: 'AUTO',
+    neutralSince:null, missingSince:null, observedAt:null, dropout:false,
+    onnxExpectedClasses:0,
     liteMode: window.innerWidth < 900,
     recognitionMode: "AUTO", // "AUTO" | "LETTERS" | "NUMBERS"
     confGate: 0.85,
@@ -274,9 +286,12 @@
   // 2. iOS Safari Camera & MediaPipe Holistic Controller
   // ==========================================================================
   function stopActiveStream() {
-    Object.assign(state,{v6Buffer:[],frameBuffer:[],indexTrail:[],pinkyTrail:[],side:null,
+    state.generation++;
+    ui('ranking').textContent='';
+    Object.assign(state,{observedAt:null,dropout:false,neutralSince:null,missingSince:null,
+      lastHandSeenTime:0,candidateStartTime:0,v6Buffer:[],frameBuffer:[],indexTrail:[],pinkyTrail:[],side:null,
       candidateLabel:null,lockedLabel:null,isRecordingTake:false,recordedFrames:[],
-      nmm:{noseXHistory:[],noseYHistory:[]}});
+      nmm:{browRaise:false,browFurrow:false,headShake:false,headNod:false,noseXHistory:[],noseYHistory:[]}});
     el.btnRecordTake.disabled=false;
     setFsmState("IDLE");
     if (state.rafId) {
@@ -290,7 +305,6 @@
       state.stream = null;
     }
     el.webcam.srcObject = null;
-    state.isProcessingFrame = false;
   }
 
   function applyMirroring() {
@@ -306,7 +320,7 @@
       throw new Error("MediaPipe Holistic script failed to load. Check internet connection.");
     }
     state.holistic = new Holistic({
-      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${file}`
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/${file}`
     });
     state.holistic.setOptions({
       modelComplexity: state.liteMode ? 0 : 1,
@@ -316,7 +330,26 @@
       minDetectionConfidence: 0.55,
       minTrackingConfidence: 0.55
     });
-    state.holistic.onResults(onHolisticResults);
+    state.holistic.onResults(results => {
+      const frame=state.activeFrame;
+      if(!frame)return;
+      const work=frame.generation===state.generation ? onHolisticResults(results) : Promise.resolve();
+      work.then(()=>frame.finish(),error=>frame.finish(error));
+      return work;
+    });
+  }
+
+  async function processFrame(generation){
+    let finish;
+    const completed=new Promise(resolve=>{finish=resolve;});
+    state.activeFrame={generation,finish};
+    try {
+      await state.holistic.send({image:el.webcam});
+      const error=await completed;
+      if(error)throw error;
+    } finally {
+      state.activeFrame=null;
+    }
   }
 
   async function startCamera() {
@@ -357,19 +390,21 @@
       el.cameraPlaceholder.classList.add("hidden");
       el.qualityText.textContent = "Tracking Active";
 
+      const generation = state.generation;
       const processLoop = async () => {
+        if (generation !== state.generation) return;
         if (!state.camRunning) return;
         if (!state.isProcessingFrame && el.webcam.readyState >= 2) {
           state.isProcessingFrame = true;
           try {
-            await state.holistic.send({ image: el.webcam });
+            await processFrame(generation);
           } catch (e) {
             console.warn("Holistic frame skip:", e);
           } finally {
             state.isProcessingFrame = false;
           }
         }
-        state.rafId = requestAnimationFrame(processLoop);
+        if (generation === state.generation) state.rafId = requestAnimationFrame(processLoop);
       };
       state.rafId = requestAnimationFrame(processLoop);
       showToast(`Camera started (${state.facingMode === "user" ? "Front" : "Rear"})`);
@@ -414,7 +449,6 @@
   // ==========================================================================
   // 3. 64-Float Holistic Feature Extractor & Non-Manual Markers
   // ==========================================================================
-  function makeEngine(state){
   function dist3(a, b) {
     if (!a || !b) return 0;
     const dx = a.x - b.x;
@@ -423,8 +457,14 @@
     return Math.hypot(dx, dy, dz);
   }
 
+  function makeEngine(state){
     // v6 channels remain anatomical even when the legacy dominant hand changes.
   function track(results, ms) {
+    // Preserve anatomical features during occlusion without splicing the other hand into a take.
+    const both = results.leftHandLandmarks && results.rightHandLandmarks;
+    const elapsed = ms - state.observedAt;
+    const held = state.side && !results[state.side==='L'?'leftHandLandmarks':'rightHandLandmarks']
+      && elapsed>=0 && elapsed<=HAND_DROP_GRACE_MS && state.wasDual;
     const input=extractHolisticFeatureVector(results,ms);
     const pose=results.poseLandmarks||[];
     const a=pose[11], b=pose[12];
@@ -440,10 +480,10 @@
     [0,11,12,13,14,15,16,23,24].forEach((id,i)=>point(pose[id],center,i*3));
     const history=state.v6Buffer;
     const prev=history.at(-1);
-    if(prev && (ms<=prev.ms || ms-prev.ms>750))history.length=0;
+    if(prev && (ms<prev.ms || ms-prev.ms>750))history.length=0;
     const frame={ms,f,raw:[false,false],speed:null};
     if(history.length && pose[15] && pose[16] && prev.wrists){
-      frame.speed=(dist3(prev.wrists[0],pose[15])+dist3(prev.wrists[1],pose[16]))*1000/scale/(ms-prev.ms);
+      frame.speed=(dist3(prev.wrists[0],pose[15])+dist3(prev.wrists[1],pose[16]))*1000/scale/Math.max(1,ms-prev.ms);
     }
     if(pose[15]&&pose[16])frame.wrists=[pose[15],pose[16]];
     const hands=[results.leftHandLandmarks,results.rightHandLandmarks];
@@ -472,23 +512,25 @@
     f[160]=Number(Boolean(face?.[10]&&face[152]&&face[1]));
     history.push(frame);
     if(history.length>Math.max(24,state.onnxShape?.[1]||0))history.shift();
-    const side=hands[1]?'R':hands[0]?'L':null;
-    const interrupted=side && state.side && (side!==state.side ||
-      (state.dropout && ms-state.observedAt>150) || ms-state.observedAt>750);
-    if(interrupted || (!side && ms-state.observedAt>150)){
+    const side=input.domHand ? (input.domHand===hands[0]?'L':'R') : null;
+    if (held && side) return {...input,frame,occluded:true};
+    if (state.side && (elapsed<0 || elapsed>750 || (side && side!==state.side) ||
+        ((!side || state.dropout) && elapsed>HAND_DROP_GRACE_MS))) {
+      state.side=null;
+      state.wasDual=false;
       state.frameBuffer.length=state.indexTrail.length=state.pinkyTrail.length=0;
       state.candidateLabel=null;
       state.candidateStartTime=0;
     }
     state.dropout=!side;
     if(side){
-      state.side=side;state.observedAt=ms;
+      state.wasDual=Boolean(both);state.side=side;state.observedAt=ms;
       state.frameBuffer.push(input.feat);
       if(state.frameBuffer.length>SEQ_LEN)state.frameBuffer.shift();
       for(const [trail,id] of [[state.indexTrail,8],[state.pinkyTrail,20]]){
         const {x,y}=input.domHand[id];
-        trail.push({x,y});
-        if(trail.length>20)trail.shift();
+        trail.push({x,y,ms,scale:Math.max(.04,dist3(input.domHand[0],input.domHand[9]))});
+        while(trail.length>150 || ms-trail[0].ms>1200)trail.shift();
       }
     }
     return {...input,frame};
@@ -510,12 +552,12 @@
         y: (pose[11].y + pose[12].y) * 0.5,
         z: ((pose[11].z || 0) + (pose[12].z || 0)) * 0.5
       };
-      shoulderWidth = Math.max(0.08, dist3(pose[11], pose[12]));
+      shoulderWidth = Math.max(0.06, dist3(pose[11], pose[12]));
     }
 
-    // Dominant & Secondary hands (prioritize right if present, else left)
-    const domHand = rightHand || leftHand;
-    const secHand = rightHand && leftHand ? leftHand : null;
+    const preferLeft=state.dominantHand==='LEFT'||(state.dominantHand==='AUTO'&&state.side==='L');
+    const domHand=preferLeft ? leftHand||rightHand : rightHand||leftHand;
+    const secHand = rightHand && leftHand ? (preferLeft?rightHand:leftHand) : null;
 
     // [0..23]: Dominant hand normalized fingertip + MCP relative positions (8 key landmarks x 3)
     const keyIdx = [0, 4, 5, 8, 9, 12, 16, 20];
@@ -565,14 +607,30 @@
     let bodyZone = "Neutral";
     if (face && face[10] && face[152] && face[1]) {
       const faceHeight = Math.max(0.05, dist3(face[10], face[152]));
-      const browDist = (face[159] && face[105]) ? Math.abs(face[159].y - face[105].y) / faceHeight : 0.14;
+      const eyes=face[33]&&face[263];
+      const norm=eyes?Math.max(.04,dist3(face[33],face[263])):faceHeight;
+      const gaps=[];
+      for(const [a,b] of [[159,105],[386,334]])
+        if(face[a]&&face[b])gaps.push(dist3(face[a],face[b])/norm);
       const n=state.nmm;
-      n.base ??= browDist;
-      n.browRaise=browDist>n.base*1.18;
-      n.browFurrow=browDist<n.base*.8;
-      if(!n.browRaise&&!n.browFurrow)n.base+=.04*(browDist-n.base);
-      for(const [arr,axis] of [[n.noseXHistory,'x'],[n.noseYHistory,'y']]){
-        arr.push({ms,v:(face[1][axis]-face[10][axis])/faceHeight});
+      if(gaps.length){
+        const gap=gaps.reduce((a,b)=>a+b)/gaps.length;
+        n.base ??= gap;
+        n.browRaise=gap>n.base*1.18;
+        n.browFurrow=gap<n.base*.8;
+        if(n.browRaise||n.browFurrow){
+          n.extremeSince ??= ms;
+          if(ms-n.extremeSince>2500)n.base+=.02*(gap-n.base);
+        } else {
+          n.extremeSince=null;
+          n.base+=.04*(gap-n.base);
+        }
+      } else n.browRaise=n.browFurrow=false;
+      const angle=eyes?Math.atan2(face[263].y-face[33].y,face[263].x-face[33].x):0;
+      const dx=(face[1].x-face[10].x)/faceHeight,dy=(face[1].y-face[10].y)/faceHeight;
+      const c=Math.cos(angle),s=Math.sin(angle);
+      for(const [arr,v] of [[n.noseXHistory,c*dx+s*dy],[n.noseYHistory,c*dy-s*dx]]){
+        arr.push({ms,v});
         while(ms-arr[0].ms>750)arr.shift();
       }
       state.nmm.headShake = detectOscillation(state.nmm.noseXHistory, 0.045);
@@ -757,21 +815,23 @@
   }
 
   function detectJTrajectory(trail) {
-    if (trail.length < 12) return false;
+    if (trail.length < 3 || trail.at(-1).ms-trail[0].ms<220) return false;
     const first = trail[0];
-    const mid = trail[Math.floor(trail.length / 2)];
+    const mid = trail.find(p=>p.ms>=(first.ms+trail.at(-1).ms)/2);
     const last = trail[trail.length - 1];
-    return (mid.y - first.y > 0.05) && (Math.abs(last.x - mid.x) > 0.04);
+    return (mid.y - first.y > .45*mid.scale) && (Math.abs(last.x - mid.x) > .35*mid.scale);
   }
 
   function detectZTrajectory(trail) {
-    if (trail.length < 14) return false;
+    let delta=0;
+    if (trail.length < 4 || trail.at(-1).ms-trail[0].ms<240) return false;
     let dxSignChanges = 0;
     let prevDx = 0;
     for (let i = 1; i < trail.length; i++) {
-      const dx = trail[i].x - trail[i - 1].x;
-      if (Math.abs(dx) < 0.008) continue;
-      const s = dx > 0 ? 1 : -1;
+      delta+=(trail[i].x-trail[i-1].x)/trail[i].scale;
+      if(Math.abs(delta)<.14)continue;
+      const s=Math.sign(delta);
+      delta=0;
       if (prevDx !== 0 && s !== prevDx) dxSignChanges++;
       prevDx = s;
     }
@@ -779,13 +839,14 @@
   }
 
   // Banded Dynamic Time Warping (DTW) across 24x64 sequences
+  let prior=new Float32Array(SEQ_LEN+1), current=new Float32Array(SEQ_LEN+1);
   function computeSequenceDTW(seqA, seqB) {
     const band = 4;
     const INF = 1e9;
-    const dp = Array.from({ length: SEQ_LEN + 1 }, () => new Float32Array(SEQ_LEN + 1).fill(INF));
-    dp[0][0] = 0;
-
-    for (let i = 1; i <= SEQ_LEN; i++) {
+    prior.fill(INF);
+    prior[0]=0;
+    for(let i=1;i<=SEQ_LEN;i++){
+      current.fill(INF);
       const jStart = Math.max(1, i - band);
       const jEnd = Math.min(SEQ_LEN, i + band);
       for (let j = jStart; j <= jEnd; j++) {
@@ -797,10 +858,13 @@
           frameDist += d * d;
         }
         frameDist = Math.sqrt(frameDist / FEAT_DIM);
-        dp[i][j] = frameDist + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
+        current[j]=frameDist+Math.min(prior[j],current[j-1],prior[j-1]);
       }
+      const swap=prior;
+      prior=current;
+      current=swap;
     }
-    return dp[SEQ_LEN][SEQ_LEN] / SEQ_LEN;
+    return prior[SEQ_LEN]/SEQ_LEN;
   }
 
   function flattenFrameBuffer(frames) {
@@ -866,7 +930,8 @@
       // 3. External ONNX Runtime Session
       if (state.onnxSession && typeof ort !== "undefined") {
         try {
-          const inputName = state.onnxSession.inputNames[0];
+          const session=state.onnxSession, labels=state.onnxLabels;
+          const inputName = session.inputNames[0];
           const dims=state.onnxShape;
           let data;
           if(dims[2]===161){
@@ -876,14 +941,14 @@
           }
           else data=flattenFrameBuffer(state.frameBuffer);
           const tensor = new ort.Tensor("float32", data, dims);
-          const outMap = await state.onnxSession.run({ [inputName]: tensor });
-          const outTensor = outMap[state.onnxSession.outputNames[0]];
+          const outMap = await exclusive(() => session.run({ [inputName]: tensor }));
+          const outTensor = outMap[session.outputNames[0]];
           const logits = Array.from(outTensor.data);
           const maxLogit = Math.max(...logits);
           const exps = logits.map((v) => Math.exp(v - maxLogit));
           const sumExp = exps.reduce((a, b) => a + b, 0);
           exps.forEach((e, idx) => {
-            const lbl = state.onnxLabels[idx] || `ONNX_${idx}`;
+            const lbl = labels[idx] || `ONNX_${idx}`;
             candidates.push({
               label: lbl,
               score: e / sumExp,
@@ -924,7 +989,11 @@
 
     const top = sorted[0];
     const runnerUpScore = sorted[1] ? sorted[1].score : 0.45;
-    // Margin-calibrated confidence instead of raw assumed percentage
+    const margin=top.score-(sorted[1]?.score??0);
+    const uncertainFlags=[];
+    if(top.type==='NUMBER'||/^\d+$/.test(top.label))uncertainFlags.push('NUMBER');
+    if(state.nmm.headShake)uncertainFlags.push('NEGATION');
+    if(margin<.08)uncertainFlags.push('CLOSE_ALTERNATIVE');
     const marginBonus = Math.min(0.10, Math.max(0, (top.score - runnerUpScore) * 0.5));
     const calibratedConf = Math.max(0, Math.min(0.99, top.score * 0.92 + marginBonus));
 
@@ -933,12 +1002,13 @@
       type: top.type,
       source: top.source,
       confidence: calibratedConf,
+      margin, uncertainFlags, top3:sorted.slice(0,3).map(({label,score,source})=>({label,score,source})),
       runnerUp: sorted[1] ? sorted[1].label : null
     };
   }
 
   // ==========================================================================
-  return {track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer};
+  return {detectJTrajectory,detectZTrajectory,computeSequenceDTW,track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer};
   }
   const {track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer}=makeEngine(state);
   // 5. Release-Locked Finite State Machine & Frame Pipeline
@@ -970,14 +1040,15 @@
     el.nmmHands.textContent = `Hands: ${holisticOut.handCount}`;
     el.nmmHands.classList.toggle("active", holisticOut.handCount > 0);
 
-    const browText = state.nmm.browRaise ? "Raised [?]" : state.nmm.browFurrow ? "Furrowed" : "Neutral";
+    const browText = state.nmm.browRaise ? "Raised" : state.nmm.browFurrow ? "Furrowed" : "Neutral";
     el.nmmBrowRaise.textContent = `Eyebrows: ${browText}`;
     el.nmmBrowRaise.classList.toggle("active", state.nmm.browRaise || state.nmm.browFurrow);
 
-    const headText = state.nmm.headShake ? "Shaking [NEG]" : state.nmm.headNod ? "Nodding" : "Neutral";
+    const headText = state.nmm.headShake ? "Shaking" : state.nmm.headNod ? "Nodding" : "Neutral";
     el.nmmHead.textContent = `Head: ${headText}`;
     el.nmmHead.classList.toggle("active", state.nmm.headShake || state.nmm.headNod);
 
+    if(holisticOut.occluded){state.neutralSince=null;return;}
     // Custom Multi-Take Recording Capture
     if (state.isRecordingTake) {
       if(!holisticOut.handCount)return;
@@ -994,14 +1065,18 @@
 
 
     // No hands visible -> reset lock and handle auto-pause spacing/punctuation
-    if (holisticOut.handCount === 0) {
+    if (!holisticOut.handCount) {
+      state.neutralSince=null;
+      state.missingSince ??= now;
+      if(now-state.missingSince<=HAND_DROP_GRACE_MS)return;
+      ui('ranking').textContent='';
       state.candidateStartTime=0;
       state.lockedLabel = null;
       state.candidateLabel = null;
       el.holdProgressBar.style.width = "0%";
       el.liveSignLabel.textContent = "—";
       el.liveSignSource.textContent = "No hands in frame";
-      el.liveConfidenceText.textContent = "Margin Conf: 0%";
+      el.liveConfidenceText.textContent = "Ranking score: 0%";
 
       if (state.fsmState !== "IDLE") setFsmState("IDLE");
 
@@ -1012,7 +1087,7 @@
           state.autoSpaceInserted = true;
           el.pauseTimerText.textContent = "Word space inserted";
         } else if (pauseElapsed > 3200 && !state.autoPeriodInserted) {
-          appendGlossToken(state.nmm.browRaise ? "?" : ".");
+          appendGlossToken(".");
           state.autoPeriodInserted = true;
           el.pauseTimerText.textContent = "Sentence ended";
         }
@@ -1020,16 +1095,34 @@
       return;
     }
 
+    if(state.missingSince!=null && now-state.missingSince>HAND_DROP_GRACE_MS){
+      state.lockedLabel=state.candidateLabel=null;
+      state.candidateStartTime=0;
+      setFsmState('IDLE');
+    }
+    state.missingSince=null;
     // Hands present
     state.lastHandSeenTime = now;
     state.autoSpaceInserted = false;
     state.autoPeriodInserted = false;
 
+    const generation=state.generation;
     const pred = await classifyWithModelsAndRules(holisticOut);
+    if(generation!==state.generation)return;
+    ui('ranking').textContent=pred ? [
+      ...pred.top3.map(c=>c.label+' '+Math.round(c.score*100)),
+      ...pred.uncertainFlags.map(f=>'Verify '+f.toLowerCase().replaceAll('_',' '))
+    ].join(' · ') : '';
     if (!pred) {
       state.candidateLabel=null;
       state.candidateStartTime=0;
-      if(state.fsmState!=="WAIT_FOR_RELEASE")setFsmState("IDLE");
+      if(state.fsmState==='WAIT_FOR_RELEASE'){
+        state.neutralSince ??= now;
+        if(now-state.neutralSince>=NEUTRAL_RELEASE_MS){
+          state.lockedLabel=state.neutralSince=null;
+          setFsmState('IDLE');
+        }
+      } else setFsmState('IDLE');
       el.liveSignLabel.textContent="—";
       el.liveSignSource.textContent="No match";
       el.liveConfidenceText.textContent="—";
@@ -1037,10 +1130,11 @@
       return;
     }
 
+    state.neutralSince=null;
     const confPct = Math.round(pred.confidence * 100);
     el.liveSignLabel.textContent = pred.label;
     el.liveSignSource.textContent = pred.source;
-    el.liveConfidenceText.textContent = `Margin Conf: ${confPct}%`;
+    el.liveConfidenceText.textContent = `Ranking score: ${confPct}%`;
 
     // Release-Lock Check: if same sign is still held after commit, stay locked until changed or dropped
     if (state.fsmState === "WAIT_FOR_RELEASE") {
@@ -1128,7 +1222,7 @@
       return;
     }
 
-    // Route low-margin confidence signs to Uncertain Approval Queue instead of polluting transcript
+    // Route low-ranking score signs to Uncertain Approval Queue instead of polluting transcript
     if (pred.confidence < state.confGate) {
       addReviewChip({
         kind: "uncertain",
@@ -1147,13 +1241,7 @@
   function commitSignToken(label, type = "SIGN") {
     pushUndoSnapshot();
 
-    // Attach Non-Manual Markers when committing word-level signs
-    let decorated = label;
-    if (type === "SIGN") {
-      if (state.nmm.headShake && !decorated.includes("[NEG]")) decorated += "[NEG]";
-      if (state.nmm.browRaise && !decorated.includes("[?]")) decorated += "[?]";
-    }
-
+    const decorated = label;
     // Merge consecutive fingerspelled letters into a word token
     if ((type === "LETTER" || type === "NUMBER") &&
         state.glossTokens.length > 0 &&
@@ -1231,7 +1319,7 @@
 
   function renderReviewQueue() {
     if (!state.reviewQueue.length) {
-      el.queueChipsContainer.innerHTML = `<span class="muted-hint">Uncertain signs (&lt;${Math.round(state.confGate * 100)}% margin confidence) and spelling fixes appear here for 1-tap approval.</span>`;
+      el.queueChipsContainer.innerHTML = `<span class="muted-hint">Uncertain signs (&lt;${Math.round(state.confGate * 100)}% ranking score) and spelling fixes appear here for 1-tap approval.</span>`;
       return;
     }
 
@@ -1382,8 +1470,8 @@
   // 7. Multi-Take Motion Sequence Recording & Strict JSON Validation
   // ==========================================================================
   function startRecordingTake() {
-    const raw = el.customSignInput.value.trim().toUpperCase().replace(/[^A-Z0-9 _-]/g, "");
-    if (!raw) {
+    const raw = el.customSignInput.value.trim().toUpperCase();
+    if (!LABEL_REGEX.test(raw)) {
       showToast("Enter a sign label first (e.g., COFFEE)");
       el.customSignInput.focus();
       return;
@@ -1446,7 +1534,7 @@
       }
       let importedCount = 0;
       for (const entry of data.signs) {
-        if (!entry || typeof entry.label !== "string" || !/^[A-Z0-9 _-]{1,32}$/.test(entry.label)) {
+        if (!entry || typeof entry.label !== "string" || !LABEL_REGEX.test(entry.label)) {
           continue;
         }
         if (!Array.isArray(entry.takes) || entry.takes.length === 0) continue;
@@ -1594,7 +1682,7 @@
         callbacks: {
           onEpochEnd: (epoch, logs) => {
             if ((epoch + 1) % 7 === 0) {
-              el.tfjsTrainLog.textContent = `Epoch ${epoch + 1}/28 — loss: ${logs.loss.toFixed(3)}, acc: ${(logs.acc * 100).toFixed(0)}%`;
+              el.tfjsTrainLog.textContent = `Epoch ${epoch + 1}/28 — loss: ${logs.loss.toFixed(3)}, training accuracy: ${(logs.acc * 100).toFixed(0)}%`;
             }
           }
         }
@@ -1629,21 +1717,27 @@
     }
     try {
       const buf = await file.arrayBuffer();
+      if (!window.crossOriginIsolated && ort.env?.wasm) ort.env.wasm.numThreads=1;
       const dims=modelShape(ui('schema').value,Number(ui('steps').value));
       const session=await ort.InferenceSession.create(buf);
       try {
         if(session.inputNames.length!==1 || session.outputNames.length!==1)throw Error('Expected one input and one output');
         const test=new ort.Tensor('float32',new Float32Array(dims[1]*dims[2]),dims);
-        const out=(await session.run({[session.inputNames[0]]:test}))[session.outputNames[0]];
+        const out=(await exclusive(() => session.run({[session.inputNames[0]]:test})))[session.outputNames[0]];
         if(out.dims.length!==2 || out.dims[0]!==1 || out.dims[1]<2 || !out.data.every(Number.isFinite))
           throw Error('Expected finite classifier scores [1, classes]');
+        state.onnxExpectedClasses=out.dims[1];
       } catch(error){await session.release?.();throw error;}
       const old=state.onnxSession;
       state.onnxSession=session;
       state.onnxShape=dims;
-      await old?.release?.();
       el.onnxModelStatus.textContent = `Loaded: ${file.name} [${dims}]`;
-      showToast(`ONNX model "${file.name}" ready`);
+      if(state.onnxLabels.length!==state.onnxExpectedClasses){
+        state.onnxLabels=[];
+        el.onnxModelStatus.textContent+=' · Supply '+state.onnxExpectedClasses+' labels';
+      }
+      showToast(el.onnxModelStatus.textContent);
+      await exclusive(() => old?.release?.());
     } catch (err) {
       el.onnxModelStatus.textContent = `Load failed: ${err.message}`;
       showToast("Failed to load .onnx model");
@@ -1656,7 +1750,10 @@
       if (!Array.isArray(parsed) || !parsed.every((s) => typeof s === "string")) {
         throw new Error("Labels JSON must be an array of strings.");
       }
+      if(state.onnxExpectedClasses && parsed.length!==state.onnxExpectedClasses)
+        throw Error('Expected '+state.onnxExpectedClasses+' labels, received '+parsed.length);
       state.onnxLabels = parsed;
+      el.onnxModelStatus.textContent=el.onnxModelStatus.textContent?.split(' · Supply')[0]??'';
       showToast(`Loaded ${parsed.length} ONNX class labels`);
     } catch (err) {
       showToast(`Labels error: ${err.message}`);
@@ -1761,16 +1858,16 @@
         if (simType === "sign") {
           el.liveSignLabel.textContent = val;
           el.liveSignSource.textContent = "Simulator";
-          el.liveConfidenceText.textContent = "Margin Conf: 94%";
+          el.liveConfidenceText.textContent = "Ranking score: 94%";
           handleRecognizedSign({ label: val, type: "SIGN", confidence: 0.94 });
         } else if (simType === "nmm") {
           if (val === "BROW_RAISE") {
             state.nmm.browRaise = !state.nmm.browRaise;
-            el.nmmBrowRaise.textContent = `Eyebrows: ${state.nmm.browRaise ? "Raised [?]" : "Neutral"}`;
+            el.nmmBrowRaise.textContent = `Eyebrows: ${state.nmm.browRaise ? "Raised" : "Neutral"}`;
             el.nmmBrowRaise.classList.toggle("active", state.nmm.browRaise);
           } else if (val === "HEAD_SHAKE") {
             state.nmm.headShake = !state.nmm.headShake;
-            el.nmmHead.textContent = `Head: ${state.nmm.headShake ? "Shaking [NEG]" : "Neutral"}`;
+            el.nmmHead.textContent = `Head: ${state.nmm.headShake ? "Shaking" : "Neutral"}`;
             el.nmmHead.classList.toggle("active", state.nmm.headShake);
           }
         } else if (simType === "uncertain") {
@@ -1817,7 +1914,7 @@
       insertWordBoundary();
       showToast("Word boundary added");
     });
-    el.btnAddPeriod.addEventListener("click", () => appendGlossToken(state.nmm.browRaise ? "?" : "."));
+    el.btnAddPeriod.addEventListener("click", () => appendGlossToken("."));
     el.btnBackspace.addEventListener("click", () => {
       if (!state.glossTokens.length) return;
       pushUndoSnapshot();
@@ -1875,6 +1972,13 @@
       state.confGate = Number(el.confGateSlider.value) / 100;
       el.confGateVal.textContent = `${el.confGateSlider.value}%`;
     });
+    ui('handPreference').onchange=e=>{
+      state.dominantHand=e.target.value;
+      state.side=null;
+      state.frameBuffer.length=state.indexTrail.length=state.pinkyTrail.length=0;
+      state.candidateLabel=null;
+      state.candidateStartTime=0;
+    };
     el.dwellSlider.addEventListener("input", () => {
       state.dwellMs = Number(el.dwellSlider.value) * 10;
       el.dwellVal.textContent = `${(state.dwellMs / 1000).toFixed(2)}s`;
@@ -1907,12 +2011,12 @@
   // Separate tracking buffers keep clip analysis out of the live transcript.
   const ui = id => document.getElementById(id);
   function clipReader() {
-    const session = {...state, lastCommittedType:null, frameBuffer:[], indexTrail:[], pinkyTrail:[],v6Buffer:[],side:null,
-      nmm:{noseXHistory:[],noseYHistory:[]}};
+    const session = {...state, wasDual:false, observedAt:null, dropout:false, lastCommittedType:null, frameBuffer:[], indexTrail:[], pinkyTrail:[],v6Buffer:[],side:null,
+      nmm:{browRaise:false,browFurrow:false,headShake:false,headNod:false,noseXHistory:[],noseYHistory:[]}};
     const engine = makeEngine(session);
     return async (results,time) => {
       const input=engine.track(results,time*1000);
-      const prediction=input.handCount?await engine.classifyWithModelsAndRules(input):null;
+      const prediction=input.handCount&&!input.occluded?await engine.classifyWithModelsAndRules(input):null;
       const row={time,hands:input.handCount,...prediction};
       const frame=input.frame;
       row.rawLeftObserved=frame.raw[0];
@@ -1921,7 +2025,7 @@
         leftMask:{enumerable:true,get:()=>frame.f[153]},
         rightMask:{enumerable:true,get:()=>frame.f[154]}
       });
-      Object.defineProperty(row,'feature',{value:input.feat});
+      Object.defineProperty(row,'feature',{value:input.occluded?null:input.feat});
       return row;
     };
   }
@@ -1952,6 +2056,82 @@
       row=next;
     }
     return Math.round(100*row[b.length]/a.length);
+  }
+
+  // Offline decoder utilities only. No trained CTC model is bundled.
+  function canonicalizeFingerspellingHand(hand,side='R'){
+    if(hand?.length!==21)return null;
+    const wrist=hand[0], scale=Math.max(.04,dist3(wrist,hand[9]));
+    const out=new Float32Array(63);
+    hand.forEach((p,i)=>{
+      out[3*i]=(p.x-wrist.x)*(side==='L'?-1:1)/scale;
+      out[3*i+1]=(p.y-wrist.y)/scale;
+      out[3*i+2]=((p.z??0)-(wrist.z??0))/scale;
+    });
+    return out;
+  }
+
+  function validateCTC(rows,vocab,blank){
+    if(!Number.isInteger(blank)||blank<0||blank>=vocab.length||
+       new Set(vocab).size!==vocab.length||vocab.some((v,i)=>i!==blank&&v.length!==1))
+      throw Error('Expected unique characters and a blank');
+    for(const row of rows)if(row.length!==vocab.length||!row.some(Number.isFinite)||
+      row.some(x=>!Number.isFinite(x)&&x!==-Infinity))throw Error('Invalid CTC frame');
+  }
+
+  function ctcGreedyDecode(rows,vocab,blank=0){
+    validateCTC(rows,vocab,blank);
+    let prev=-1,text='';
+    for(const row of rows){
+      const id=row.indexOf(Math.max(...row));
+      if(id!==prev&&id!==blank)text+=vocab[id];
+      prev=id;
+    }
+    return text;
+  }
+
+  function ctcPrefixBeamDecode(rows,vocab,{blankId=0,beamWidth=5}={}){
+    validateCTC(rows,vocab,blankId);
+    if(!Number.isInteger(beamWidth)||beamWidth<1)throw Error('Invalid beam width');
+    const add=(a,b)=>Math.max(a,b)===-Infinity?-Infinity:
+      Math.max(a,b)+Math.log1p(Math.exp(-Math.abs(a-b)));
+    const total=pair=>add(pair[0],pair[1]);
+    // Track log mass ending in blank and nonblank separately for each prefix.
+    let beams=new Map([['',[0,-Infinity]]]);
+    for(const row of rows){
+      const next=new Map();
+      function emit(key,slot,value){
+        if(value===-Infinity)return;
+        const pair=next.get(key)??[-Infinity,-Infinity];
+        pair[slot]=add(pair[slot],value);
+        next.set(key,pair);
+      }
+      for(const [prefix,mass] of beams){
+        const sum=total(mass);
+        emit(prefix,0,sum+row[blankId]);
+        row.forEach((score,id)=>{
+          if(id===blankId)return;
+          const ch=vocab[id], repeat=prefix.endsWith(ch);
+          if(repeat)emit(prefix,1,mass[1]+score);
+          emit(prefix+ch,1,(repeat?mass[0]:sum)+score);
+        });
+      }
+      beams=new Map([...next].sort((a,b)=>total(b[1])-total(a[1])).slice(0,beamWidth));
+    }
+    return [...beams].map(([text,mass])=>({text,logProb:total(mass)}));
+  }
+
+  function characterErrorRate(reference,hypothesis){
+    const normalize=s=>Array.from(s.toUpperCase().trim().replace(/\s+/g,' '));
+    const a=normalize(reference),b=normalize(hypothesis);
+    if(!a.length)return b.length?null:0;
+    let row=Array.from({length:b.length+1},(_,i)=>i);
+    for(const ch of a){
+      const next=[row[0]+1];
+      b.forEach((v,i)=>next.push(Math.min(row[i+1]+1,next[i]+1,row[i]+Number(ch!==v))));
+      row=next;
+    }
+    return Number((100*row[b.length]/a.length).toFixed(2));
   }
 
   function setupLab(){
@@ -1994,11 +2174,11 @@
       const name=ui('signName').value.trim().toUpperCase();
       const start=ui('fromSec').valueAsNumber,end=ui('toSec').valueAsNumber;
       const say=t=>ui('learnStatus').textContent=t;
-      if(!/^[A-Z0-9][A-Z0-9 '-]{0,39}$/.test(name))return say('Enter a short English label.');
+      if(!LABEL_REGEX.test(name))return say('Enter a short English label.');
       if(!(start>=0 && end>start && end<=Math.min(video.duration,rows.length/fps)+.001 && end-start<=4))
         return say('Choose up to 4 seconds within the scanned portion.');
       const selected=rows.filter(r=>r.time>=start && r.time<end);
-      const features=selected.filter(r=>r.hands).map(r=>r.feature);
+      const features=selected.filter(r=>r.hands&&r.feature).map(r=>r.feature);
       if(features.length<4 || features.length<selected.length*.7)
         return say('Too few tracked frames. Try a clearer interval or higher sample rate.');
       const takes=[...(state.customSigns[name]?.takes||[]),flattenFrameBuffer(features)];
@@ -2006,7 +2186,7 @@
       say('Added '+name+' • take '+takes.length+' to this session. Test with a different recording.');
     };
     function seek(t){
-      if(video.currentTime===t && video.readyState>=2)return Promise.resolve();
+      if(Math.abs(video.currentTime-t)<.002 && !video.seeking && video.readyState>=2)return Promise.resolve();
       return new Promise((resolve,reject)=>{
         const timer=setTimeout(()=>{video.onseeked=null;reject(Error('Seek timed out'));},8000);
         video.onseeked=()=>{clearTimeout(timer);video.onseeked=null;resolve();};
@@ -2023,8 +2203,8 @@
       ui('done').value=0;report('Loading motion tracking…');
       let tracker;
       try{
-        tracker=new Holistic({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/holistic/'+f});
-        tracker.setOptions({modelComplexity:1,smoothLandmarks:true,enableSegmentation:false,
+        tracker=new Holistic({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/'+f});
+        tracker.setOptions({modelComplexity:state.liteMode?0:1,smoothLandmarks:true,enableSegmentation:false,
           refineFaceLandmarks:false,minDetectionConfidence:.55,minTrackingConfidence:.55});
         const read=clipReader();
         let pending;
@@ -2083,4 +2263,3 @@
   bindEvents();
   loadCustomSignsFromDB();
 })();
-
