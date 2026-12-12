@@ -9,7 +9,7 @@ function load(now=()=>1000,overrides={}){
   Object.assign(box,overrides);
   const code=src.slice(0,src.indexOf('  // Boot')).replace("if(ui('lab'))setupLab();",'')
     .replace('drawHolisticSkeleton(ctx, canvas.width, canvas.height, results);','');
-  vm.runInNewContext(code+'globalThis.api={relativeBeamMass,handFeatures129,BASE_DICTIONARY,lexiconTrie,prefixBonus,agreeLetters,alignSymbols,speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
+  vm.runInNewContext(code+'globalThis.api={LETTERS,bankWords,getPracticePool,addGloss,commitSignToken,editCueRange,expressionText,measureFace,cuesOf,undoLastAction,relativeBeamMass,handFeatures129,BASE_DICTIONARY,lexiconTrie,prefixBonus,agreeLetters,alignSymbols,speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
   return box.api;
 }
 const hand=(x=.5)=>Array.from({length:21},(_,i)=>({x:x+i*.003,y:.5-i*.003,z:0}));
@@ -625,4 +625,103 @@ with open(d/'data.csv','w') as f:
       assert.equal(result.greedy_cer,result.edits/5);
     }
   }finally{fs.rmSync(tmp,{recursive:true,force:true});}
+});
+
+test('A–Z keyboard and practice pool include every letter, including motion J and Z',()=>{
+  const a=load();
+  a.state.recognitionMode='LETTERS';
+  assert.equal(a.getPracticePool().join(''),'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  for(const c of a.LETTERS)a.commitSignToken(c,'LETTER');
+  assert.equal(a.state.glossTokens[0].text,a.LETTERS);
+});
+test('word bank, free text, long gloss and phrase-level cue corrections stay separate',()=>{
+  const a=load();
+  assert.ok(a.bankWords('','').length>=800);
+  assert.ok(a.bankWords('Deaf life','interp').includes('INTERPRETER'));
+  a.addGloss('Pramesh visit Kathmandu tomorrow');
+  a.editCueRange(2,4,['browRaise','headNod']);
+  assert.equal(a.expressionText(a.state.glossTokens),'PRAMESH [Brows raised + Head nod] (VISIT KATHMANDU TOMORROW)');
+  a.undoLastAction();
+  assert.equal(a.expressionText(a.state.glossTokens),'PRAMESH VISIT KATHMANDU TOMORROW');
+  a.addGloss('UNLISTED '.repeat(600));
+  assert.equal(a.state.glossTokens.length,604);
+  assert.equal(a.state.glossTokens.at(-1).text,'UNLISTED');
+});
+test('eye and mouth cues clear on loss, carry through gloss and never imply negation',()=>{
+  const a=load(),n=a.state.nmm;
+  const f=face().faceLandmarks;
+  for(const [idx,x,y] of [[13,.5,.31],[14,.5,.36],[61,.47,.31],[291,.53,.31],
+    [33,.42,.26],[133,.46,.26],[362,.54,.26],[263,.58,.26],[145,.45,.28],[386,.55,.26],[374,.55,.28]])f[idx]={x,y};
+  a.measureFace(f,n);
+  assert.ok(n.eyeWide&&n.mouthOpen&&n.lipRound);
+  n.headShake=true;
+  a.commitSignToken('SCHOOL');
+  assert.equal(a.state.glossTokens[0].text,'SCHOOL');
+  assert.match(a.expressionText(a.state.glossTokens),/Head shake/);
+  a.track({},300);
+  assert.equal(a.cuesOf(n).length,0);
+});
+test('My signs restricts matching to personal examples and Video Lab exports expression observations',async()=>{
+  const a=load();
+  a.state.recognitionMode='PERSONAL';
+  const read=a.clipReader();
+  await read(face(),0);
+  const row=await read(face(.5,.05),.05);
+  assert.ok(row.expressions.includes('browRaise'));
+  assert.equal((await read(R,.1)).label,undefined);
+  a.state.customSigns.MEETING={takes:[]};
+  assert.deepEqual([...a.getPracticePool()],['MEETING']);
+});
+
+// Geometric fixtures test reachable branches, never signer accuracy.
+test('every A–Z camera proposal is reachable on synthetic landmarks, J and Z require motion',()=>{
+  const a=load(),engine=a.makeEngine(a.state);
+  function shape(c){
+    const h=Array.from({length:21},()=>({x:0,y:0,z:0}));
+    const set=(k,x,y,z=0)=>h[k]={x,y,z};
+    for(const [j,t] of [8,12,16,20].entries()){
+      const x=(j-1)*.25;
+      set(t-3,x,-1);set(t-2,x,-1.1);set(t,x,-.8);
+    }
+    set(4,.05,-.3);
+    const up={B:4,W:3,H:2,K:2,P:2,R:2,U:2,V:2,D:1,G:1,L:1,Q:1,Z:1};
+    for(let j=0;j<(up[c]||0);j++)set(8+4*j,(j-1)*.25,-2);
+    if('AIJY'.includes(c)&&c!=='A')set(20,.5,-2);
+    if('ALY'.includes(c))set(4,-1.1,-1);
+    if('GH'.includes(c))set(8,-1.2,-1);
+    if('QP'.includes(c))set(8,-.25,1.6);
+    if('VK'.includes(c))set(8,-.6,-2);
+    if(c==='K')set(4,-.1,-1.2);
+    if(c==='R')set(8,.18,-2);
+    if(c==='X'){set(6,-.25,-1.7);set(8,-.25,-1.38);}
+    if(c==='C'){set(6,-.25,-1.2);set(8,-.25,-.55);set(12,0,-.6);set(4,.4,-.3);}
+    if(c==='E')set(4,0,-.8);
+    if(c==='O'){set(8,-.25,-.5);set(4,-.25,-.5);}
+    if(c==='F'){for(const t of [12,16,20])set(t,h[t].x,-2);set(4,-.25,-.8);}
+    if('TNM'.includes(c))set(4,({T:-.1,N:.1,M:.36})[c],-.42,.1);
+    return h;
+  }
+  const motion=[0,1,0,1].map((x,i)=>({x,y:i,scale:1,ms:i*100}));
+  for(const c of a.LETTERS){
+    const h=shape(c);
+    assert.equal(engine.alphabetProposal(h,c==='Z'?motion:[],c==='J'?motion:[]),c,c);
+    if(c==='Z'||c==='J')assert.notEqual(engine.alphabetProposal(h,[],[]),c);
+  }
+});
+test('face-relative word candidates require real face anchors in the input',()=>{
+  const a=load(),{anchoredWord}=a.makeEngine(a.state);
+  const h=hand(),f=face().faceLandmarks;
+  for(const i of [8,12,16,20])h[i]={x:.4+(i-8)*.016,y:.21,z:0};
+  h[4]=f[152];
+  assert.equal(anchoredWord(h,null),null);
+  assert.equal(anchoredWord(h,f),'MOTHER');
+  h[4]=f[10];
+  assert.equal(anchoredWord(h,f),'FATHER');
+  h[20]=h[0];h[8]=f[152];
+  assert.equal(anchoredWord(h,f),'WATER');
+  h[12]=h[16]=h[0];h[8]=f[10];
+  assert.equal(anchoredWord(h,f),'THINK');
+  f[13]={x:.51,y:.35,z:0};
+  for(const i of [4,8,12,16,20])h[i]=f[13];
+  assert.equal(anchoredWord(h,f),'EAT');
 });
