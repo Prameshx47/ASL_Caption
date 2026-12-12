@@ -1,88 +1,65 @@
-# ASL Live Caption Studio v7.0
+# ASL Live Caption Studio v7.1
 
-Experimental sign recognition and video review. This project is independent of Google DeepMind. It produces candidate labels, not reliable sentence translations. The browser downloads dependencies online and processes clips on device.
+Experimental ASL candidate recognition for a live camera or a local video. Inspect the read-only raw gloss and review the English draft for errors. English output uses phrase rules. No trained ASL, fingerspelling or translation weights are bundled.
 
-## Tracking and regression tests
+## Run and verify
 
-Run `node --test tests/v6-regression.test.mjs tests/v7-regression.test.mjs`. Live and recorded paths share the same tracker. Camera training requires observed hands. Facial cues use a rolling baseline and 750 ms motion history. They are experimental, not proof of grammatical meaning.
+Serve index.html, style.css and script.js together over HTTPS or use localhost for desktop development. For example, run `python3 -m http.server 8000 --bind 127.0.0.1` and open http://localhost:8000. Camera access requires permission. The browser downloads MediaPipe Holistic 0.5.1675471629, TensorFlow.js 4.20.0 and ONNX Runtime Web 1.18.0 from jsDelivr. Allow local blob workers, WASM and these dependency downloads.
 
-- Legacy classifiers use float32 [1,24,64]. V6 uses [1,T,161], T from 4 to 256, with full windows. Train using the same sampling rate as inference.
-- Upper body slots 0–26 use pose points 0,11,12,13,14,15,16,23,24 centered on the shoulders. Left and right hands use wrist-relative XYZ in 27–89 and 90–152, respectively. All distances scale by shoulder width (fallback 0.25).
-- Masks 153–154 indicate missing (0), interpolated (0.5), or observed (1). Slots 155–160 contain brow raise, brow furrow, head shake, head nod, mouth opening ratio and face presence. These are geometric cues, not blendshapes.
-- Only interpolate wrist-relative hand shape between same-side observations at most 150 ms apart. No inferred frame contributes to observed counts or saved training examples. At 6 and 12 fps even one missed sample exceeds the limit. Choose 24 fps for gap repair.
-- A replay of one 30 fps clip produced 191 observed frames and 11 additional estimated frames out of 227. No verified translation score. Test on independent signers before drawing conclusions.
-
-## v7.0 behavior and limits
-
-Choose Auto, Left or Right before recording. Auto keeps the first tracked side when a second hand appears. A brief loss of the primary hand during a two-hand sign pauses legacy capture for up to 150 ms. A held caption unlocks after more than 150 ms of missing samples or 250 ms of visible unmatched hands. These are experimental thresholds. J and Z use a 1.2-second motion history and palm-relative displacement. No fixed sampling rate is enforced.
-
-The display lists up to three candidate scores. The main ranking score also uses a margin adjustment. Neither is a calibrated probability. Treat number, possible negation and close alternatives as review prompts. Facial cues alone no longer insert question marks or negation. The English draft uses phrase rules. TF.js training accuracy measures fit to recorded takes only.
-
-The camera awaits each result. Live, clip and model validation runs share a queue. Non-isolated pages request single-thread WASM. Provide labels in model output order. A count mismatch is rejected or cleared. Placeholder ONNX indices indicate missing labels.
-
-### Fingerspelling research
-
-`canonicalizeFingerspellingHand` returns 63 wrist-relative floats with mirrored left X. The standalone CTC helpers consume one row per time step with one column per vocabulary entry. Use logits for greedy decoding and log probabilities for prefix beam search. Blank defaults to index 0. Character error rate is a percentage, preserves punctuation, folds case and normalizes whitespace. An empty reference with nonempty output returns null. No trained CTC, continuous segmentation or ASL translation model is included. The live loader still accepts isolated classifiers only.
-
-No datasets are distributed here. [FSboard](https://openaccess.thecvf.com/content/CVPR2025/supplemental/Georg_FSboard_Over_3_CVPR_2025_supplemental.pdf) is CC BY 4.0. Retain attribution and check participant rights. Keep [How2Sign](https://how2sign.github.io/), [ASL Citizen](https://www.microsoft.com/en-us/research/project/asl-citizen/dataset-license/), [WLASL](https://github.com/dxli94/WLASL) and [OpenASL](https://github.com/chevalierNoir/OpenASL/blob/main/LICENSE.md) in noncommercial research workflows. Check each release for additional use and redistribution restrictions before training. Separate evaluation signers and phrases from training.
-
-Node tests use synthetic frames and mock sessions. Before release, test camera switching, sustained ONNX inference, video seeking at 6/12/24 fps and a DON'T export/import round trip on actual devices. Keep testing data separate from personal takes.
-
-## Video lab
-
-1. Stop the camera. Open Video lab and select a browser-playable clip up to 60 seconds. Start with 6 fps on mobile. A higher rate costs more processing time.
-2. Tap a candidate to replay it at half speed. Repeated labels spanning at least two samples and roughly 160 ms appear for review. Scores are ranking signals. A wrong sign can score highly.
-3. Optional training uses the selected interval, up to four seconds, and your own label. At least four samples and 70% hand coverage are required. Saved features enter the local custom motion library. Use separate recordings for practice and evaluation.
-4. For comparison, enter a reviewed transcript and an independently obtained Google Pixel SL2T transcript for the same signing. Supply the signer's intended English. Word error rate uses normalized English words and can exceed 100%. A human-edited result measures the review workflow, not raw model accuracy. Check meaning, names and negation separately. Blank inputs are unscored.
-5. Export JSON for timestamps, ranked labels, coverage per frame, transcripts and scores. No pixels or training vectors are included. Treat transcripts as private. Changing files clears the current review.
-
-## Repository Structure
-
-```text
-├── README.md     # Project documentation & setup guide
-├── index.html    # Main application layout, PWA meta tags, & Conversation Mode UI
-├── style.css     # Responsive mobile-first styling, safe-area insets, & HUD themes
-├── tests/        # v6 and v7 Node regression suites
-└── script.js     # MediaPipe Holistic tracking, DTW/TF.js/ONNX AI engine, & FSM logic
+```sh
+node --check script.js
+node --test tests/v6-regression.test.mjs tests/v7-regression.test.mjs
 ```
 
-## Key Features
+The tests use synthetic timestamps, landmarks, mock browser APIs and model sessions. They execute the embedded worker code in a VM. They do not measure recognition quality, real browser performance or device compatibility.
 
-1. **Full Upper-Body, Face & Dual-Hand Tracking (MediaPipe Holistic):**
-   - Tracks both hands, upper-body pose anchors (`Forehead`, `Chin`, `Chest`, `Neutral`), and facial Non-Manual Markers (eyebrow raise, brow furrow, headshake, head nod).
-   - Includes a **Mobile Lite / High Detail** complexity toggle and frame concurrency lock optimized for iPhone Safari.
-2. **Temporal Motion AI (DTW + TensorFlow.js + ONNX):**
-   - **Built-in rules:** A B D F I J L O S U V W Y Z, digits 0 1 2 5 6 9, selected one-handed signs and MORE, WORK, HELP, MEET. Results need review.
-   - **Multi-Take Motion Sequence Recorder:** Record full 24-frame movement clips across varied angles and signing speeds, saved locally in `IndexedDB`.
-   - **Banded Dynamic Time Warping (DTW):** Speed-tolerant motion matching across your recorded takes.
-   - **In-Browser TensorFlow.js 1D-CNN:** Train a custom neural sequence classifier directly on your personal takes.
-   - **External classifier:** Select the matching input layout before importing ONNX weights. A zero-input trial checks compatibility with the selected shape and expects a single [1, classes] logits output. No trained weights are bundled.
-3. **Anti-Spam & Precision Safeguards:**
-   - **Release-Locked Finite State Machine (`IDLE → DETECTING → COMMITTED → WAIT_FOR_RELEASE`):** Prevents held signs from repeating uncontrollably.
-   - **Parallel 1-Hand & 2-Hand Auto Mode:** Evaluates dominant-hand and two-hand signs simultaneously with context-aware disambiguation (`V/2`, `W/6`, `F/OK`).
-   - **Uncertain Queue & Non-Destructive Auto-Fix:** Low-margin predictions route to a tap-to-approve queue, and spelling suggestions always include 1-click **Undo**.
-4. **Practice Test & Confusion Matrix:**
-   - Blind practice drills calculate your real, validated pass/fail accuracy per sign rather than assumed confidence scores.
-5. **Dual Output & Full-Screen Two-Way Conversation Mode:**
-   - Displays raw `ASL Gloss` alongside editable `Natural English`.
-   - Full-screen **Conversation Mode** pairs oversized captions and Text-to-Speech (TTS) with a two-way reply box (typing + Web Speech API voice-to-text) for communicating with hearing partners.
+## Camera and capture
 
-## Deploying Privately via GitHub Pages (For iPhone Safari)
+1. Choose a signing hand. Auto keeps the current primary hand when a second hand appears. A brief disappearance during a two-hand sign pauses capture. The release lock tolerates 150 ms of missing hands and clears after 250 ms of visible unmatched hands.
+2. Select Auto, Letters or Numbers. The top matches are ranking signals. The face and head badges show geometric cues. They do not insert punctuation or negation.
+3. Record one gesture per take. Each take uses 24 sample positions separated by 50 ms, spanning 1.15 seconds. Capture restarts after a gap over 150 ms. Framing, distance and speed still matter.
+4. Try separate recordings in Blind Practice. Review close matches, names, numbers and possible negation before using the English draft.
 
-> **Important:** iOS Safari blocks camera access on local `file://` pages and requires an `https://` origin.
+Stopping cancels the active frame, clears histories and releases the camera. A three-second watchdog covers the send and result callback. Timeout retires the stale tracker. A slow initial asset download may require a retry. A backward clock clears motion histories.
 
-1. Create a new repository on GitHub (set to **Private** if you want to keep the source code private).
-2. Upload all four files (`README.md`, `index.html`, `style.css`, `script.js`) to the root of your repository.
-3. Open **Settings → Pages** in your repository:
-   - Under **Build and deployment → Source**, select **Deploy from a branch**.
-   - Select the `main` branch and `/ (root)` folder, then click **Save**.
-4. Wait 1–2 minutes for GitHub to publish your `https://<username>.github.io/<repo-name>/` URL.
-5. Open that URL in **Safari** on your iPhone, tap **Start Camera**, and optionally tap **Share → Add to Home Screen** for a full-screen app experience.
+## Sampling and inference
 
-## Privacy & Third-Party Libraries
+Live and clip inputs use timestamped features and linear interpolation on a right-aligned 20 Hz grid. A gap over 150 ms invalidates the affected window. New training examples and DTW/TF.js predictions require full windows. The isolated ONNX paths can warm up using edge padding to preserve v6 behavior. Warm-up predictions are discarded. Old motion-library takes retain their original sampling because they lack timestamps. Re-record them for consistent timing.
 
-- Camera and clip analysis runs locally. The app does not upload frames or poses. Optional browser speech features may use external services. Use typed replies for private conversations.
-- **Open-Source Client Libraries (Loaded via CDN):**
-  - `@mediapipe/holistic` (Apache 2.0)
-  - `@tensorflow/tfjs` (Apache 2.0)
-  - `onnxruntime-web` (MIT)
+| Input | Output | Use |
+| --- | --- | --- |
+| Float32 [1,24,64] | [1,classes] logits | Legacy hand, location and facial features |
+| Float32 [1,T,161] | [1,classes] logits | Anatomical left and right channels |
+| Float32 [1,T,63] | [1,time,vocabulary] logits or log probabilities | CTC in Letters mode |
+
+For variable lengths choose 4–256 time steps. Supply one input and one output. Every successful model replacement clears all labels. Load a JSON string array in exact class order after loading the model. Output width and label count must agree. For CTC use a blank at index 0 and distinct single characters, for example `["_","A","B","L"," "]`. The 21 XYZ landmarks are wrist-relative, normalized by palm length and mirrored in X for the left hand. The prefix beam decoder merges holds and preserves blank-separated repeats. It examines rolling windows and can repeat or miss text at boundaries. It needs compatible trained weights. A 135-feature encoder is incompatible.
+
+The 161-channel layout stores upper body points 0,11,12,13,14,15,16,23,24 in slots 0–26, wrist-relative left and right hand XYZ in 27–89 and 90–152, and masks in 153–154. Masks indicate missing (0), estimated (0.5) or observed (1). The final six channels hold brow raise, brow furrow, head shake, nod, mouth opening and face presence. Shoulder width has a 0.06 floor. Raw observation counts exclude interpolation.
+
+DTW scoring and ONNX WASM run in local workers. Each worker accepts one active job and retains only the newest waiting job. ONNX uses one WASM thread. If Worker is absent the same operations run locally on the main thread. TF.js and MediaPipe remain on the main thread.
+
+## Unknown decisions and personalized training
+
+A pose gate checks hand shape energy and wrist height or motion. An ambiguous learned distribution is rejected for a top score below 0.75, margin below 0.15 or normalized entropy above 0.55. Combined ranking also checks the best distinct alternatives. The dwell and review thresholds still apply. These are experimental filters. They can miss static signs, reject ambiguous pairs or accept unfamiliar movements. Only the personal classifier has a fitted temperature when enough takes exist. External model scores, rule rankings and CTC beam scores are uncalibrated.
+
+In Tab 3 train with at least two signs and two independent takes per sign. The most recent fifth of each class, at least one take, stays out for final validation. With at least three takes in every class, one additional take per class is reserved to fit a temperature by negative log likelihood. Otherwise temperature stays at 1. Only training takes receive a small in-plane rotation. The report shows held-out top-1 precision, recall and F1 for each class and their unweighted Macro-F1. Missed classes score zero. Training accuracy is separate. This measures the personal classifier alone, before rejection. Reused recordings and same-signer evaluation can inflate scores.
+
+The trained model, label order, temperature and report persist together at `indexeddb://asl-personal-v1` and restore at startup. Retrain after changing your library. Deleting a take does not remove an existing model. Clearing browser site data removes the saved model and local examples. Export examples first if needed.
+
+## Video Lab
+
+Choose a browser-playable local clip up to 60 seconds. The muted inline player attempts play and pause before scanning. At 6 fps adjacent samples are about 167 ms apart, so choose 12 or 24 fps for training and temporal inference. At 12 fps a single missed sample already exceeds 150 ms. Use 24 fps for more gap tolerance.
+
+Select a timeline marker or candidate button to replay at half speed. Focus the video or Review and trim controls and use the left and right arrow keys. Each step follows the selected sample interval. A variable-rate source may seek to the nearest available decoded frame. Set start and end to preview a non-destructive trim. For training choose 1.15–4 seconds with at least 70% hand coverage and tracking through the end. The final complete 24-sample window is saved. Choose a different clip for testing.
+
+JSON review exports include timestamps, candidate labels, tracking coverage, transcripts and word error measurements. They exclude video pixels and raw training vectors. Motion-library exports contain personal feature vectors. Keep both exports private.
+
+## Privacy and release checks
+
+Video, pose data and model execution stay on the device. The app includes no remote inference endpoint. Speech controls require a local English voice or a browser that supports local-only recognition. Type replies when unavailable. Dependency downloads require network access.
+
+Before release, test on iPhone Safari and desktop browsers. Check stop/restart, camera flip, held signs, sustained inference, three model schemas, local model restoration after reload, trim controls, a DON'T label export/import and a variable-frame-rate clip. Evaluate accuracy with independent examples and Deaf signer review. No real-device or signer benchmark is claimed here.
+
+## Dataset boundaries
+
+No datasets are distributed here. [FSboard](https://openaccess.thecvf.com/content/CVPR2025/supplemental/Georg_FSboard_Over_3_CVPR_2025_supplemental.pdf) is CC BY 4.0. Retain attribution and check participant rights. Keep [How2Sign](https://how2sign.github.io/), [ASL Citizen](https://www.microsoft.com/en-us/research/project/asl-citizen/dataset-license/), [WLASL](https://github.com/dxli94/WLASL) and [OpenASL](https://github.com/chevalierNoir/OpenASL/blob/main/LICENSE.md) in noncommercial research workflows. Check each release for additional use and redistribution restrictions before training. Separate evaluation signers and phrases from training.
