@@ -1,10 +1,19 @@
-# ASL Live Caption Studio v7.3
+# ASL Live Caption Studio v8.0
 
 Experimental ASL candidate recognition for a live camera or a local video. Inspect the read-only raw gloss and review the English draft for errors. English output uses phrase rules. No trained ASL, fingerspelling or translation weights are bundled.
 
-## v7.3 gloss and expressions
+## v8.0 practice studio
 
-- Type any word, name or phrase and press Add gloss. The transcript has no fixed word count. Open Word bank to search by category or tap a word. The initial 811 entries are writing aids. They do not represent 811 camera-trained signs. Personal dictionary additions stay in this browser.
+Open Practice studio under the camera. Choose one of five examples and move through the highlighted parts with Back and Next. Add example to gloss appends the whole sample with expression spans. The camera checks the current visible cue only. It cannot grade grammar or meaning. Live captioning continues while the studio is open.
+
+- Set neutral face samples 12 valid frames of brow and eye geometry. Relax and face the camera. Stopping the camera clears calibration.
+- Type a word into Practice A–Z. Use Next for each letter, including repeats. The optional camera guess uses the experimental handshape and J/Z motion rules independently of the model selected for captions.
+- The initial word bank now has 1,062 entries, including campus, access, careers, sports and transit vocabulary. Train personal signs separately.
+- Optional external reading at [HandSpeak](https://www.handspeak.com/) covers [yes/no questions](https://www.handspeak.com/topic/72/), [WH questions](https://www.handspeak.com/topic/73/) and [topics](https://www.handspeak.com/topic/39/). Links open only on request. No video, gloss or pose is sent to HandSpeak. No HandSpeak media or dataset is included or used for training.
+
+## Gloss and expressions
+
+- Type any word, name or phrase and press Add gloss. The transcript has no fixed word count. Open Word bank to search by category or tap a word. Word bank entries are writing aids. Personal dictionary additions stay in this browser.
 - Tap A–Z to spell words, including repeats. Use Space to finish a word or Delete letter to correct it. Choose Letters for experimental A–Z camera suggestions and alphabet practice. J and Z rely on motion. Hand angle, depth and occlusion can make similar letters hard to distinguish. A loaded CTC model takes priority in Letters mode.
 - In Auto, MOTHER, FATHER, THINK, EAT and WATER use experimental face-relative cues. Review before accepting. Choose Train typed word for custom signs, then My signs to match recorded examples without built-in candidates. Training labels retain the existing 40-character file format.
 - The camera estimates brow position, eye aperture, mouth opening or rounding and head movement. These observations can be wrong, especially during blinks or changes of angle. Video Lab includes per-frame cues in its local review export. Cues are kept separate from English translation and do not determine intent or emotion.
