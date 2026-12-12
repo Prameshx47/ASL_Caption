@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ASL Studio" />
   <meta name="theme-color" content="#0b101b" />
-  <title>ASL Live Caption Studio v7.0 — Mobile &amp; iOS Safari</title>
+  <title>ASL Live Caption Studio v7.1 — Mobile &amp; iOS Safari</title>
   <link rel="stylesheet" href="style.css" />
 
   <!-- MediaPipe Holistic & TensorFlow.js / ONNX Runtime Web -->
@@ -24,7 +24,7 @@
   <!-- Top App Header -->
   <header class="app-header">
     <div class="brand-group">
-      <div class="brand-badge">ASL v7.0</div>
+      <div class="brand-badge">ASL v7.1</div>
       <div>
         <h1>ASL Live Caption Studio</h1>
         <p class="subtitle">Holistic Motion AI &bull; On-device processing</p>
@@ -50,8 +50,8 @@
 <div class="labgrid">
 <div>
 <label>01 &nbsp; Select a local recording<input id="clipFile" type="file" accept="video/*"></label>
-<video id="clip" playsinline muted controls preload="auto"></video>
-<div class="labrow"><select id="rate" aria-label="Samples per second"><option value="6">6 fps · Quick</option><option selected value="12">12 fps · Standard</option><option value="24">24 fps · Detailed</option></select>
+<video id="clip" webkit-playsinline playsinline muted controls preload="auto"></video>
+<div class="labrow"><select id="rate" aria-label="Samples per second"><option value="6">6 fps · Review only</option><option selected value="12">12 fps · Standard</option><option value="24">24 fps · Detailed</option></select>
 <button id="scan" disabled>Analyze clip</button><button id="cancelScan" disabled>Stop</button></div>
 <progress id="done" value="0" max="1"></progress>
 <p role="status" id="report">Up to 60 seconds. Video stays on this device. Model files load online.</p>
@@ -59,11 +59,19 @@
 <div>
 <strong>02 &nbsp; Inspect candidate signs</strong>
 <p>Tap a match to replay at half speed. Scores reflect rule or model strength, not accuracy. Rapid movements can be missed.</p>
+<div id="timeline" role="group" aria-label="Candidate timeline"></div>
+<fieldset id="reviewTools" tabindex="0">
+<legend>Review and trim</legend>
+<div class="labrow"><button id="prevFrame">← Previous</button><button id="nextFrame">Next →</button></div>
+<p>Use ← or → here to step by one sample at the selected rate.</p>
+<div class="labrow"><button id="trimStart">Set start</button><button id="trimEnd">Set end</button><button id="playTrim">Preview trim</button></div>
+<div class="labrow"><label>Start (s)<input id="fromSec" type="number" min="0" step=".001"></label><label>End (s)<input id="toSec" type="number" min="0" step=".001"></label></div>
+</fieldset>
 <div id="matches"></div>
 <details><summary>Teach a sign from this clip</summary>
-<p>Choose a segment with one sign. Saving adds motion features to your local training library. Use different clips for testing.</p>
+<p>Choose 1.15–4 seconds at 12 or 24 fps. The last 1.15 seconds of tracked movement are saved. Saving adds motion features to your local training library. Use different clips for testing.</p>
 <label>Sign label<input id="signName" maxlength="40"></label>
-<div class="labrow"><label>Start (s)<input id="fromSec" type="number" min="0" step=".001"></label><label>End (s)<input id="toSec" type="number" min="0" step=".001"></label></div>
+
 <button id="learn" disabled>Save training example</button><p id="learnStatus" role="status"></p></details>
 <label>Reviewed English transcript<textarea id="draft" placeholder="Write your interpretation after review"></textarea></label>
 <label>Google SL2T output · manual<textarea id="pixel" placeholder="Paste unedited Pixel output for this clip"></textarea></label>
@@ -180,10 +188,10 @@
       <div class="caption-card">
         <div class="caption-block">
           <div class="caption-label-row">
-            <label for="glossOutput">RAW ASL GLOSS + NON-MANUAL MARKERS</label>
+            <label for="glossOutput">RAW ASL GLOSS · READ ONLY</label>
             <span class="pause-timer" id="pauseTimerText">Auto-space ready</span>
           </div>
-          <div id="glossOutput" class="gloss-box" contenteditable="true" role="textbox" aria-label="Raw ASL Gloss"></div>
+          <div id="glossOutput" class="gloss-box" contenteditable="false" aria-readonly="true" role="textbox" aria-label="Raw ASL Gloss"></div>
         </div>
 
         <div class="caption-block">
@@ -221,12 +229,12 @@
 
           <div class="form-row">
             <input type="text" id="customSignInput" class="text-input" placeholder="Sign label (e.g., COFFEE, MEETING, HELP)" maxlength="40" />
-            <button id="btnRecordTake" class="btn btn-primary" type="button">Record 24-Frame Take</button>
+            <button id="btnRecordTake" class="btn btn-primary" type="button">Record 1.15 s take</button>
           </div>
 
           <div class="record-status-box" id="recordStatusBox">
             <div class="record-progress-header">
-              <span id="recordStatusText">Ready to record 24-frame holistic sequence</span>
+              <span id="recordStatusText">24 samples at 20 Hz · keep hands visible</span>
               <span id="recordFrameCount">0 / 24</span>
             </div>
             <div class="hold-bar-bg">
@@ -298,18 +306,19 @@
       <div id="tabModels" class="tab-panel">
         <div class="panel-section">
           <h3>1. On-Device TensorFlow.js 1D-CNN</h3>
-          <p class="panel-desc">Trains a temporal convolutional neural network directly in your browser on your recorded multi-take clips (requires &ge;2 distinct signs).</p>
+          <p class="panel-desc">Trains a temporal convolutional neural network directly in your browser on your recorded multi-take clips (at least two signs and two separate takes each).</p>
           <div class="model-action-row">
             <button id="btnTrainTfjs" class="btn btn-primary" type="button">Train TF.js Neural Model</button>
             <span class="badge-status" id="tfjsModelStatus">Not Trained</span>
           </div>
+          <output id="validation">Held-out Macro-F1 · untested</output>
           <div class="log-box" id="tfjsTrainLog">Waiting for multi-take training data...</div>
         </div>
 
         <div class="panel-section">
           <h3>2. External ONNX Runtime Model (.onnx)</h3>
-          <p class="panel-desc">Float32 sign classifier with output [1, classes]. Choose the matching schema before loading.</p>
-          <label>Input <select id="schema"><option value="64">Legacy [1,24,64]</option><option value="161">Experimental [1,T,161]</option></select></label> <label>V6 steps <input id="steps" type="number" value="24" min="4" max="256"></label>
+          <p class="panel-desc">Choose a 20 Hz model, then load its matching JSON labels. CTC needs Letters mode, a [1,time,vocabulary] output and blank at index 0.</p>
+          <label>Input <select id="schema"><option value="64">Legacy [1,24,64]</option><option value="161">Experimental [1,T,161]</option><option value="63">CTC [1,T,63]</option></select></label> <label>Time steps <input id="steps" type="number" value="24" min="4" max="256"></label>
           <div class="onnx-upload-grid">
             <label class="btn btn-secondary file-label">
               Load .ONNX Weights
