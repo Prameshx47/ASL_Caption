@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v7.3 — Mobile & iOS Safari Engine
+   ASL Live Caption Studio v8.0 — Mobile & iOS Safari Engine
    - MediaPipe Holistic (Face, Upper-Body Pose, & Dual Hands)
    - 24-Frame x 64-Float Temporal Motion Sequences (DTW + TF.js 1D-CNN + ONNX)
    - Release-Locked Finite State Machine (IDLE -> DETECTING -> COMMITTED -> WAIT_FOR_RELEASE)
@@ -426,6 +426,11 @@
     'Food':"FOOD BREAKFAST LUNCH DINNER SNACK EAT DRINK WATER COFFEE TEA MILK JUICE SODA BREAD BUTTER EGG CHEESE RICE NOODLES SOUP SALAD VEGETABLE FRUIT APPLE BANANA ORANGE GRAPE POTATO MEAT CHICKEN BEEF PORK FISH PIZZA SANDWICH BURGER FRIES CAKE COOKIE ICE-CREAM CHOCOLATE SUGAR SALT PEPPER SWEET SOUR SPICY DELICIOUS HUNGRY THIRSTY FULL ALLERGY MENU ORDER RESTAURANT STORE GROCERY KITCHEN REFRIGERATOR TABLE PLATE CUP FORK SPOON",
     'Places':"HOME HOUSE ROOM BATHROOM BEDROOM KITCHEN DOOR WINDOW CHAIR BED OUTSIDE INSIDE CITY TOWN COUNTRY CANADA AMERICA NEPAL TORONTO ROCHESTER NEW-YORK STORE MALL BANK PARK CHURCH MOSQUE TEMPLE HOSPITAL CLINIC PHARMACY GYM POOL SCHOOL LIBRARY AIRPORT HOTEL BUS TRAIN CAR TAXI BIKE PLANE ROAD STREET PARKING TICKET MAP ADDRESS LEFT RIGHT STRAIGHT NEAR FAR BACK FRONT UP DOWN NORTH SOUTH EAST WEST WEATHER SUN RAIN SNOW WIND CLOUD STORM UMBRELLA",
     'Health':"HELP EMERGENCY SAFE DANGER STOP WAIT PLEASE CALL POLICE FIRE AMBULANCE HOSPITAL DOCTOR NURSE MEDICINE ALLERGY PAIN HURT SICK FEVER COUGH HEADACHE DIZZY TIRED HEALTH BETTER WORSE BREATHE FALL ACCIDENT HEAD FACE EYE EAR NOSE MOUTH TEETH THROAT NECK SHOULDER ARM HAND FINGER CHEST HEART STOMACH BACK LEG FOOT KNEE BODY",
+    'Campus life':"DORM ROOMMATE SUITE RESIDENCE HOUSING LEASE LANDLORD RENT DEPOSIT MAINTENANCE LAUNDRY CAFETERIA DINING GROCERY GROCERIES FREEZER MICROWAVE KITCHEN MOVE-IN MOVE-OUT SEMESTER SYLLABUS ENROLL REGISTRATION WAITLIST PREREQUISITE ELECTIVE CREDIT MAJOR MINOR ADVISOR TUTOR TUTORING LAB LECTURE MODULE PORTAL ASSIGNMENT DEADLINE QUIZ MIDTERM FINALS DIPLOMA DEGREE TRANSFER GRADUATION SCHOLARSHIP TUITION BURSARY FINANCIAL-AID TRANSCRIPT TEXTBOOK CALCULATOR WHITEBOARD PROJECTOR CAMPUS SHUTTLE PARKING PERMIT",
+    'Access & advocacy':"ADVOCATE ADVOCACY BARRIER AUDISM INCLUSION EQUITY RIGHTS PRIVACY CONSENT CONFIDENTIAL REQUEST ARRANGE CONFIRM CANCEL RESCHEDULE AVAILABLE AVAILABILITY CAPTIONING SUBTITLE SUBTITLES TRANSCRIPTION CART VRS TTY VRI CDI INTERPRETING DEAFBLIND TACTILE PROTACTILE LOW-VISION SIGHTLINE VISIBILITY GLARE SHADOW BACKLIGHT FRAMING CONTRAST BRIGHTNESS FLASH ALERT VIBRATION NOTIFICATION PIN SPOTLIGHT SCREEN-SHARE MICROPHONE MUTE UNMUTE LAG RECONNECT BANDWIDTH WEBCAM CLARIFY REPHRASE REPEAT SPELL SLOW-DOWN",
+    'Careers & finance':"CO-OP RECRUITER RESUME COVER-LETTER REFERENCE REFERRAL INTERNSHIP INTERN PORTFOLIO LINKEDIN INTERVIEW HIRE HIRING ONBOARDING SUPERVISOR MANAGER EMPLOYEE EMPLOYER CONTRACT PART-TIME FULL-TIME REMOTE HYBRID SALARY WAGE HOURLY OVERTIME PAYCHECK PAYROLL TAX BENEFITS INSURANCE ACCOUNTING FINANCE ANALYST ANALYSIS DATABASE SPREADSHEET EXCEL SQL DASHBOARD REPORT CHART GRAPH METRIC BUDGET EXPENSE INCOME PROFIT REVENUE BALANCE SAVINGS ACCOUNT TRANSACTION INVOICE RECEIPT REFUND DISCOUNT PURCHASE CASH CREDIT-CARD DEBIT LOAN INTEREST DEBT INVEST MARKET ECONOMY INFLATION CURRENCY",
+    'Clubs & sports':"TREASURER PRESIDENT VICE-PRESIDENT SECRETARY BOARD COMMITTEE ELECTION NOMINATE VOTE AGENDA MINUTES MOTION APPROVE REJECT REIMBURSE FUNDRAISER SPONSOR DONATE CHARITY VOLUNTEER ORGANIZE EVENT VENUE RESERVE CATERING TICKET RSVP AUDIENCE STAGE PERFORMANCE FESTIVAL WORKSHOP CONFERENCE TOURNAMENT LEAGUE TEAMMATE COACH REFEREE SCORE WIN LOSE TIE CHAMPION MEDAL TROPHY BADMINTON VOLLEYBALL BASKETBALL FOOTBALL SOCCER BASEBALL TENNIS HOCKEY SWIM RUN JUMP SERVE PASS BLOCK COURT FIELD GYM FITNESS STRETCH TRAINING WEIGHT EXERCISE REST",
+    'Getting around':"ROUTE MAP GPS STATION TERMINAL PLATFORM SUBWAY STREETCAR FERRY TAXI RIDESHARE BICYCLE HELMET WHEELCHAIR RAMP ELEVATOR ESCALATOR STAIRS ENTRANCE EXIT HALLWAY LOBBY BASEMENT UPSTAIRS DOWNSTAIRS INTERSECTION CROSSWALK SIDEWALK CORNER BRIDGE TUNNEL HIGHWAY TRAFFIC DETOUR DELAY RUSH-HOUR DEPARTURE ARRIVAL BOARDING GATE FLIGHT AIRLINE LUGGAGE SUITCASE BACKPACK PASSPORT CUSTOMS BORDER DESTINATION HOTEL CHECK-IN CHECK-OUT RESERVATION TRIP VACATION TRAVEL NORTH SOUTH EAST WEST STRAIGHT OPPOSITE ACROSS BETWEEN BESIDE BEHIND NEARBY",
     'Numbers & colors':"ZERO ONE TWO THREE FOUR FIVE SIX SEVEN EIGHT NINE TEN ELEVEN TWELVE THIRTEEN FOURTEEN FIFTEEN SIXTEEN SEVENTEEN EIGHTEEN NINETEEN TWENTY THIRTY FORTY FIFTY SIXTY SEVENTY EIGHTY NINETY HUNDRED THOUSAND MILLION COLOR BLACK WHITE RED BLUE GREEN YELLOW ORANGE PURPLE PINK BROWN GRAY GOLD SILVER"
   };
   const bank=Object.fromEntries(Object.entries(groups).map(([name,list])=>[name,list.split(' ')]));
@@ -439,6 +444,107 @@
   const manualCues=new Set();
   function currentCues(){return mergeCues(cuesOf(state.nmm),[...manualCues]);}
 
+  // Original practice prompts. Each step identifies the span of a visual cue.
+  const lessons=[
+    ['Yes / no','Are you ready?',[['YOU READY','browRaise']],72],
+    ['WH question','Where is the meeting?',[['MEETING',''],['WHERE','browFurrow']],73],
+    ['Topic and comment','As for that book, I like it.',[['THAT BOOK','browRaise'],['I LIKE','']],39],
+    ['Negation','I don’t want coffee.',[['COFFEE',''],['I NOT WANT','headShake']],null],
+    ['Two cues','As for tomorrow, what time?',[['TOMORROW','browRaise'],['TIME WHAT','browFurrow']],26]
+  ];
+  function lessonTokens(steps){
+    return steps.flatMap(([phrase,cue])=>phrase.split(' ').map(text=>({text,isSpelled:false,cues:cue?[cue]:[]})));
+  }
+  function practiceSteps(word){
+    const clean=word.trim().toUpperCase();
+    return /^[A-Z]+(?:[ '-]+[A-Z]+)*$/.test(clean)?[...clean.replace(/[ '-]+/g,'')].map(c=>[c,'letter']):[];
+  }
+  let coach=null;
+  function cueMatch(step,n,letter){
+    const [target,key]=step;
+    if(key==='letter')return letter===target;
+    if(!n.faceVisible)return false;
+    return key?!!n[key]:!n.browRaise&&!n.browFurrow&&!n.headShake;
+  }
+  function coachFrame(input){
+    if(!coach||!ui('coach').open)return;
+    const step=coach.steps[coach.index];
+    const spelling=step[1]==='letter';
+    const letter=spelling && input.domHand && !input.occluded && alphabetProposal(input.domHand,state.indexTrail,state.pinkyTrail);
+    const match=cueMatch(step,state.nmm,letter);
+    const status=ui('coachStatus');
+    const message=match?'Cue seen · tap Next when ready':spelling?'Camera guess · '+(letter||'—'):
+      state.nmm.faceVisible?'Watch the expression strip above':'Bring your face into view';
+    if(status.textContent!==message)status.textContent=message;
+    status.classList.toggle('seen',match);
+  }
+  function drawCoach(){
+    const {steps,index}=coach;
+    const [target,key]=steps[index];
+    const hint=key==='letter'?({J:'Trace a J with your pinky',Z:'Trace a Z with your index finger'}[target]||
+      (index && steps[index-1][0]===target?'Repeat this letter with a small shift':'Fingerspell this letter')):cueNames[key]||'Relax brows and head';
+    ui('coachStep').textContent=(index+1)+' / '+steps.length+'  ·  '+hint;
+    ui('coachTarget').textContent=target;
+    ui('coachStatus').textContent='Use Start Camera for optional feedback';
+    ui('coachStatus').classList.remove('seen');
+    ui('coachNext').textContent=index+1===steps.length?'Restart':'Next';
+    ui('coachBack').disabled=index===0;
+  }
+  function setupCoach(){
+    const select=ui('lesson');
+    lessons.forEach(([name],i)=>select.add(new Option(name,String(i))));
+    function choose(){
+      const [,english,steps,page]=lessons[Number(select.value)];
+      coach={steps,index:0};
+      ui('coachPhrase').textContent=english+' · '+steps.map(s=>s[0]).join(' / ');
+      ui('lessonLink').hidden=!page;
+      ui('lessonLink').href=page?'https://www.handspeak.com/topic/'+page+'/':'https://www.handspeak.com/';
+      ui('addExample').hidden=false;
+      drawCoach();
+    }
+    select.onchange=choose;
+    choose();
+    ui('coachNext').onclick=()=>{coach.index=(coach.index+1)%coach.steps.length;drawCoach();};
+    ui('coachBack').onclick=()=>{coach.index=Math.max(0,coach.index-1);drawCoach();};
+    ui('addExample').onclick=()=>{
+      pushUndoSnapshot();
+      state.glossTokens.push(...lessonTokens(coach.steps));
+      renderTranscripts();
+      showToast('Example added to gloss');
+    };
+    ui('spellForm').onsubmit=e=>{
+      e.preventDefault();
+      const word=ui('spellTarget').value.trim().toUpperCase();
+      const steps=practiceSteps(word);
+      if(!steps.length)return showToast('Use letters A–Z, spaces, hyphens or apostrophes.');
+      coach={steps,index:0};
+      select.selectedIndex=-1;
+      ui('coachPhrase').textContent='Fingerspelling · '+word;
+      ui('lessonLink').hidden=ui('addExample').hidden=true;
+      drawCoach();
+    };
+    ui('neutralFace').onclick=()=>{
+      if(!startCalibration(state.nmm))return showToast('Start the camera and face it first.');
+      ui('calibration').textContent='Hold a relaxed face for 12 frames';
+    };
+  }
+  function startCalibration(n){
+    if(!n.faceVisible)return false;
+    n.samples=[];
+    return true;
+  }
+  function sampleFace(n,gap,ratio){
+    if(!n.samples||!(gap>0&&ratio>0))return;
+    n.samples.push([gap,ratio]);
+    if(n.samples.length===12){
+      const median=k=>n.samples.map(s=>s[k]).sort((a,b)=>a-b)[6];
+      n.base=median(0);
+      n.eyeBase=median(1);
+      n.extremeSince=null;
+      n.samples=null;
+      n.browRaise=n.browFurrow=false;
+    }
+  }
   function measureFace(face,n){
     const pair=(a,b)=>face?.[a]&&face[b]?dist3(face[a],face[b]):null;
     const mouth=pair(13,14),width=pair(61,291);
@@ -449,8 +555,10 @@
       return w && gap!=null ? gap/w : null;
     });
     const ratio=eyes.every(v=>v!=null)?(eyes[0]+eyes[1])/2:null;
-    n.eyeWide=ratio!=null && ratio>.41;
-    n.squint=ratio!=null && ratio<.15;
+    if(n.samples && !(face?.[1]&&face[10]&&face[152]))n.samples=[];
+    if(face?.[1]&&face[10]&&face[152])sampleFace(n,n.gap,ratio);
+    n.eyeWide=ratio!=null && ratio>(n.eyeBase?n.eyeBase*1.35:.41);
+    n.squint=ratio!=null && ratio<(n.eyeBase?n.eyeBase*.55:.15);
     n.faceVisible=!!(face?.[10]&&face[1]&&face[152]);
   }
 
@@ -517,6 +625,7 @@
 
   let glossReady=false;
   function setupGloss(){
+    setupCoach();
     glossReady=true;
     for(const name of [...Object.keys(bank),'Personal'])ui('wordGroup').add(new Option(name,name));
     for(const ch of LETTERS){
@@ -757,6 +866,7 @@
   // ==========================================================================
   function stopActiveStream() {
     state.generation++;
+    if(glossReady){ui("calibration").textContent="Set a neutral face after starting the camera.";drawCoach();}
     state.spelling={};
     state.activeFrame?.cancel?.();
     state.activeFrame?.finish();
@@ -1126,8 +1236,10 @@
       for(const [a,b] of [[159,105],[386,334]])
         if(face[a]&&face[b])gaps.push(dist3(face[a],face[b])/norm);
       const n=state.nmm;
+      n.gap=null;
       if(gaps.length){
         const gap=gaps.reduce((a,b)=>a+b)/gaps.length;
+        n.gap=gap;
         n.base ??= gap;
         n.browRaise=gap>n.base*1.18;
         n.browFurrow=gap<n.base*.8;
@@ -1575,7 +1687,7 @@
   // ==========================================================================
   return {alphabetProposal,anchoredWord,detectJTrajectory,detectZTrajectory,computeSequenceDTW,track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer};
   }
-  const {computeSequenceDTW,track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer}=makeEngine(state);
+  const {alphabetProposal,computeSequenceDTW,track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer}=makeEngine(state);
   // 5. Release-Locked Finite State Machine & Frame Pipeline
   // ==========================================================================
   function setFsmState(next) {
@@ -1615,6 +1727,9 @@
 
     const detected=cuesOf(state.nmm);
     ui('faceCues').textContent=state.nmm.faceVisible?(detected.map(k=>cueNames[k]).join(' · ')||'Face tracked'):'Face out of view';
+    coachFrame(holisticOut);
+    if(glossReady && (state.nmm.samples||state.nmm.eyeBase))
+      ui('calibration').textContent=state.nmm.samples?'Relax your face · '+state.nmm.samples.length+' / 12 frames':'Neutral face set for this camera session';
     if(holisticOut.occluded){state.neutralSince=null;return;}
     // Custom Multi-Take Recording Capture
     if (state.isRecordingTake) {
