@@ -1,16 +1,32 @@
-# ASL Live Caption Studio v6.0
+# ASL Live Caption Studio v7.0
 
 Experimental sign recognition and video review. This project is independent of Google DeepMind. It produces candidate labels, not reliable sentence translations. The browser downloads dependencies online and processes clips on device.
 
-## v6 tracking and tests
+## Tracking and regression tests
 
-Run `node --test tests/v6-regression.test.mjs`. Live and recorded paths share the same tracker. Camera training requires observed hands. Facial cues use a rolling baseline and 750 ms motion history. They are experimental, not proof of grammatical meaning.
+Run `node --test tests/v6-regression.test.mjs tests/v7-regression.test.mjs`. Live and recorded paths share the same tracker. Camera training requires observed hands. Facial cues use a rolling baseline and 750 ms motion history. They are experimental, not proof of grammatical meaning.
 
 - Legacy classifiers use float32 [1,24,64]. V6 uses [1,T,161], T from 4 to 256, with full windows. Train using the same sampling rate as inference.
 - Upper body slots 0–26 use pose points 0,11,12,13,14,15,16,23,24 centered on the shoulders. Left and right hands use wrist-relative XYZ in 27–89 and 90–152, respectively. All distances scale by shoulder width (fallback 0.25).
 - Masks 153–154 indicate missing (0), interpolated (0.5), or observed (1). Slots 155–160 contain brow raise, brow furrow, head shake, head nod, mouth opening ratio and face presence. These are geometric cues, not blendshapes.
 - Only interpolate wrist-relative hand shape between same-side observations at most 150 ms apart. No inferred frame contributes to observed counts or saved training examples. At 6 and 12 fps even one missed sample exceeds the limit. Choose 24 fps for gap repair.
 - A replay of one 30 fps clip produced 191 observed frames and 11 additional estimated frames out of 227. No verified translation score. Test on independent signers before drawing conclusions.
+
+## v7.0 behavior and limits
+
+Choose Auto, Left or Right before recording. Auto keeps the first tracked side when a second hand appears. A brief loss of the primary hand during a two-hand sign pauses legacy capture for up to 150 ms. A held caption unlocks after more than 150 ms of missing samples or 250 ms of visible unmatched hands. These are experimental thresholds. J and Z use a 1.2-second motion history and palm-relative displacement. No fixed sampling rate is enforced.
+
+The display lists up to three candidate scores. The main ranking score also uses a margin adjustment. Neither is a calibrated probability. Treat number, possible negation and close alternatives as review prompts. Facial cues alone no longer insert question marks or negation. The English draft uses phrase rules. TF.js training accuracy measures fit to recorded takes only.
+
+The camera awaits each result. Live, clip and model validation runs share a queue. Non-isolated pages request single-thread WASM. Provide labels in model output order. A count mismatch is rejected or cleared. Placeholder ONNX indices indicate missing labels.
+
+### Fingerspelling research
+
+`canonicalizeFingerspellingHand` returns 63 wrist-relative floats with mirrored left X. The standalone CTC helpers consume one row per time step with one column per vocabulary entry. Use logits for greedy decoding and log probabilities for prefix beam search. Blank defaults to index 0. Character error rate is a percentage, preserves punctuation, folds case and normalizes whitespace. An empty reference with nonempty output returns null. No trained CTC, continuous segmentation or ASL translation model is included. The live loader still accepts isolated classifiers only.
+
+No datasets are distributed here. [FSboard](https://openaccess.thecvf.com/content/CVPR2025/supplemental/Georg_FSboard_Over_3_CVPR_2025_supplemental.pdf) is CC BY 4.0. Retain attribution and check participant rights. Keep [How2Sign](https://how2sign.github.io/), [ASL Citizen](https://www.microsoft.com/en-us/research/project/asl-citizen/dataset-license/), [WLASL](https://github.com/dxli94/WLASL) and [OpenASL](https://github.com/chevalierNoir/OpenASL/blob/main/LICENSE.md) in noncommercial research workflows. Check each release for additional use and redistribution restrictions before training. Separate evaluation signers and phrases from training.
+
+Node tests use synthetic frames and mock sessions. Before release, test camera switching, sustained ONNX inference, video seeking at 6/12/24 fps and a DON'T export/import round trip on actual devices. Keep testing data separate from personal takes.
 
 ## Video lab
 
@@ -26,13 +42,14 @@ Run `node --test tests/v6-regression.test.mjs`. Live and recorded paths share th
 ├── README.md     # Project documentation & setup guide
 ├── index.html    # Main application layout, PWA meta tags, & Conversation Mode UI
 ├── style.css     # Responsive mobile-first styling, safe-area insets, & HUD themes
+├── tests/        # v6 and v7 Node regression suites
 └── script.js     # MediaPipe Holistic tracking, DTW/TF.js/ONNX AI engine, & FSM logic
 ```
 
 ## Key Features
 
 1. **Full Upper-Body, Face & Dual-Hand Tracking (MediaPipe Holistic):**
-   - Tracks both hands, upper-body pose anchors (`Forehead`, `Chin`, `Chest`, `Neutral`), and facial Non-Manual Markers (eyebrow raise `[?]`, brow furrow, headshake `[NEG]`, head nod).
+   - Tracks both hands, upper-body pose anchors (`Forehead`, `Chin`, `Chest`, `Neutral`), and facial Non-Manual Markers (eyebrow raise, brow furrow, headshake, head nod).
    - Includes a **Mobile Lite / High Detail** complexity toggle and frame concurrency lock optimized for iPhone Safari.
 2. **Temporal Motion AI (DTW + TensorFlow.js + ONNX):**
    - **Built-in rules:** A B D F I J L O S U V W Y Z, digits 0 1 2 5 6 9, selected one-handed signs and MORE, WORK, HELP, MEET. Results need review.
@@ -64,9 +81,8 @@ Run `node --test tests/v6-regression.test.mjs`. Live and recorded paths share th
 
 ## Privacy & Third-Party Libraries
 
-- **Zero Server Telemetry:** All camera frames, landmarks, custom training clips, and transcripts stay inside your browser's memory and `IndexedDB`.
+- Camera and clip analysis runs locally. The app does not upload frames or poses. Optional browser speech features may use external services. Use typed replies for private conversations.
 - **Open-Source Client Libraries (Loaded via CDN):**
-  - `@mediapipe/holistic` & `@mediapipe/camera_utils` (Apache 2.0)
+  - `@mediapipe/holistic` (Apache 2.0)
   - `@tensorflow/tfjs` (Apache 2.0)
   - `onnxruntime-web` (MIT)
-
