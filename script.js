@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v4.1 — Mobile & iOS Safari Engine
+   ASL Live Caption Studio v6.0 — Mobile & iOS Safari Engine
    - MediaPipe Holistic (Face, Upper-Body Pose, & Dual Hands)
    - 24-Frame x 64-Float Temporal Motion Sequences (DTW + TF.js 1D-CNN + ONNX)
    - Release-Locked Finite State Machine (IDLE -> DETECTING -> COMMITTED -> WAIT_FOR_RELEASE)
@@ -39,7 +39,7 @@
 
     // Rolling 24-frame Holistic buffer
     frameBuffer: [],
-    wristTrail: [],
+    indexTrail: [], pinkyTrail: [], v6Buffer: [], onnxShape:[1,24,64],
 
     // Non-Manual Markers
     nmm: {
@@ -274,6 +274,11 @@
   // 2. iOS Safari Camera & MediaPipe Holistic Controller
   // ==========================================================================
   function stopActiveStream() {
+    Object.assign(state,{v6Buffer:[],frameBuffer:[],indexTrail:[],pinkyTrail:[],side:null,
+      candidateLabel:null,lockedLabel:null,isRecordingTake:false,recordedFrames:[],
+      nmm:{noseXHistory:[],noseYHistory:[]}});
+    el.btnRecordTake.disabled=false;
+    setFsmState("IDLE");
     if (state.rafId) {
       cancelAnimationFrame(state.rafId);
       state.rafId = null;
@@ -418,7 +423,78 @@
     return Math.hypot(dx, dy, dz);
   }
 
-  function extractHolisticFeatureVector(results) {
+    // v6 channels remain anatomical even when the legacy dominant hand changes.
+  function track(results, ms) {
+    const input=extractHolisticFeatureVector(results,ms);
+    const pose=results.poseLandmarks||[];
+    const a=pose[11], b=pose[12];
+    const scale=a&&b ? Math.max(.06,dist3(a,b)) : .25;
+    const center=a&&b ? {x:(a.x+b.x)/2,y:(a.y+b.y)/2,z:((a.z||0)+(b.z||0))/2} : {x:.5,y:.65,z:0};
+    const f=new Float32Array(161);
+    function point(p,o,i){
+      if(!p)return;
+      f[i]=(p.x-o.x)/scale;
+      f[i+1]=(p.y-o.y)/scale;
+      f[i+2]=((p.z||0)-(o.z||0))/scale;
+    }
+    [0,11,12,13,14,15,16,23,24].forEach((id,i)=>point(pose[id],center,i*3));
+    const history=state.v6Buffer;
+    const prev=history.at(-1);
+    if(prev && (ms<=prev.ms || ms-prev.ms>750))history.length=0;
+    const frame={ms,f,raw:[false,false],speed:null};
+    if(history.length && pose[15] && pose[16] && prev.wrists){
+      frame.speed=(dist3(prev.wrists[0],pose[15])+dist3(prev.wrists[1],pose[16]))*1000/scale/(ms-prev.ms);
+    }
+    if(pose[15]&&pose[16])frame.wrists=[pose[15],pose[16]];
+    const hands=[results.leftHandLandmarks,results.rightHandLandmarks];
+    hands.forEach((hand,k)=>{
+      if(!hand || hand.length!==21)return;
+      const offset=27+63*k;
+      hand.forEach((p,i)=>point(p,hand[0],offset+3*i));
+      frame.raw[k]=true;
+      f[153+k]=1;
+      // Only close a gap when both endpoints are real and on the same side.
+      let j=history.length-1;
+      while(j>=0 && !history[j].raw[k])j--;
+      if(j<0 || ms-history[j].ms>150)return;
+      const start=history[j];
+      for(const mid of history.slice(j+1)){
+        const t=(mid.ms-start.ms)/(ms-start.ms);
+        for(let n=offset;n<offset+63;n++)mid.f[n]=start.f[n]*(1-t)+f[n]*t;
+        mid.f[153+k]=.5;
+      }
+    });
+    f.set(input.feat.subarray(56,60),155);
+    const face=results.faceLandmarks;
+    if(face?.[13]&&face[14]&&face[10]&&face[152]){
+      f[159]=dist3(face[13],face[14])/Math.max(.05,dist3(face[10],face[152]));
+    }
+    f[160]=Number(Boolean(face?.[10]&&face[152]&&face[1]));
+    history.push(frame);
+    if(history.length>Math.max(24,state.onnxShape?.[1]||0))history.shift();
+    const side=hands[1]?'R':hands[0]?'L':null;
+    const interrupted=side && state.side && (side!==state.side ||
+      (state.dropout && ms-state.observedAt>150) || ms-state.observedAt>750);
+    if(interrupted || (!side && ms-state.observedAt>150)){
+      state.frameBuffer.length=state.indexTrail.length=state.pinkyTrail.length=0;
+      state.candidateLabel=null;
+      state.candidateStartTime=0;
+    }
+    state.dropout=!side;
+    if(side){
+      state.side=side;state.observedAt=ms;
+      state.frameBuffer.push(input.feat);
+      if(state.frameBuffer.length>SEQ_LEN)state.frameBuffer.shift();
+      for(const [trail,id] of [[state.indexTrail,8],[state.pinkyTrail,20]]){
+        const {x,y}=input.domHand[id];
+        trail.push({x,y});
+        if(trail.length>20)trail.shift();
+      }
+    }
+    return {...input,frame};
+  }
+
+  function extractHolisticFeatureVector(results,ms=performance.now()) {
     const feat = new Float32Array(FEAT_DIM);
     const pose = results.poseLandmarks;
     const face = results.faceLandmarks;
@@ -490,17 +566,15 @@
     if (face && face[10] && face[152] && face[1]) {
       const faceHeight = Math.max(0.05, dist3(face[10], face[152]));
       const browDist = (face[159] && face[105]) ? Math.abs(face[159].y - face[105].y) / faceHeight : 0.14;
-      state.nmm.browRaise = browDist > 0.175;
-      state.nmm.browFurrow = browDist < 0.105;
-
-      // Track nose tip (landmark 1) for headshake [NEG] and nod
-      const noseX = face[1].x / faceHeight;
-      const noseY = face[1].y / faceHeight;
-      state.nmm.noseXHistory.push(noseX);
-      state.nmm.noseYHistory.push(noseY);
-      if (state.nmm.noseXHistory.length > 18) state.nmm.noseXHistory.shift();
-      if (state.nmm.noseYHistory.length > 18) state.nmm.noseYHistory.shift();
-
+      const n=state.nmm;
+      n.base ??= browDist;
+      n.browRaise=browDist>n.base*1.18;
+      n.browFurrow=browDist<n.base*.8;
+      if(!n.browRaise&&!n.browFurrow)n.base+=.04*(browDist-n.base);
+      for(const [arr,axis] of [[n.noseXHistory,'x'],[n.noseYHistory,'y']]){
+        arr.push({ms,v:(face[1][axis]-face[10][axis])/faceHeight});
+        while(ms-arr[0].ms>750)arr.shift();
+      }
       state.nmm.headShake = detectOscillation(state.nmm.noseXHistory, 0.045);
       state.nmm.headNod = detectOscillation(state.nmm.noseYHistory, 0.045);
 
@@ -516,6 +590,9 @@
         else if (hy < face[152].y + faceHeight * 0.25) bodyZone = "Chin";
         else if (hy < shoulderCenter.y + shoulderWidth * 0.4) bodyZone = "Chest";
       }
+    } else {
+      Object.assign(state.nmm,{browRaise:false,browFurrow:false,headShake:false,headNod:false,
+        noseXHistory:[],noseYHistory:[]});
     }
 
     const handCount = (rightHand ? 1 : 0) + (leftHand ? 1 : 0);
@@ -528,7 +605,8 @@
   }
 
   function detectOscillation(arr, threshold) {
-    if (arr.length < 10) return false;
+    if (arr.length < 5 || arr.at(-1).ms-arr[0].ms<180) return false;
+    arr=arr.map(p=>p.v);
     let turns = 0;
     let prevDir = 0;
     const minVal = Math.min(...arr);
@@ -616,7 +694,7 @@
 
     // 1 vs D vs Z (trajectory check on pinky/index)
     if (!thumbOut && indexUp && !middleUp && !ringUp && !pinkyUp) {
-      const zMotion = detectZTrajectory(state.wristTrail);
+      const zMotion = detectZTrajectory(state.indexTrail);
       if (zMotion) {
         candidates.push({ label: "Z", score: 0.92, type: "LETTER", source: "Motion Trajectory" });
       } else {
@@ -650,7 +728,7 @@
 
     // I vs J
     if (!thumbOut && !indexUp && !middleUp && !ringUp && pinkyUp) {
-      const jMotion = detectJTrajectory(state.wristTrail);
+      const jMotion = detectJTrajectory(state.pinkyTrail);
       if (jMotion) {
         candidates.push({ label: "J", score: 0.92, type: "LETTER", source: "Motion Trajectory" });
       } else {
@@ -782,11 +860,22 @@
         }
       }
 
+    }
+    const v6=state.onnxShape[2]===161;
+    if(v6 ? state.v6Buffer.length>=state.onnxShape[1] : state.frameBuffer.length>=12){
       // 3. External ONNX Runtime Session
       if (state.onnxSession && typeof ort !== "undefined") {
         try {
           const inputName = state.onnxSession.inputNames[0];
-          const tensor = new ort.Tensor("float32", flatSeq, [1, SEQ_LEN, FEAT_DIM]);
+          const dims=state.onnxShape;
+          let data;
+          if(dims[2]===161){
+            data=new Float32Array(dims[1]*161);
+            const seq=state.v6Buffer.slice(-dims[1]);
+            seq.forEach((item,i)=>data.set(item.f,(dims[1]-seq.length+i)*161));
+          }
+          else data=flattenFrameBuffer(state.frameBuffer);
+          const tensor = new ort.Tensor("float32", data, dims);
           const outMap = await state.onnxSession.run({ [inputName]: tensor });
           const outTensor = outMap[state.onnxSession.outputNames[0]];
           const logits = Array.from(outTensor.data);
@@ -849,9 +938,9 @@
   }
 
   // ==========================================================================
-  return {extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer};
+  return {track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer};
   }
-  const {extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer}=makeEngine(state);
+  const {track,extractHolisticFeatureVector,classifyWithModelsAndRules,flattenFrameBuffer}=makeEngine(state);
   // 5. Release-Locked Finite State Machine & Frame Pipeline
   // ==========================================================================
   function setFsmState(next) {
@@ -872,7 +961,8 @@
     }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    const holisticOut = extractHolisticFeatureVector(results);
+    const now=performance.now();
+    const holisticOut=track(results,now);
     drawHolisticSkeleton(ctx, canvas.width, canvas.height, results);
 
     // Update NMM & Zone HUD
@@ -890,6 +980,7 @@
 
     // Custom Multi-Take Recording Capture
     if (state.isRecordingTake) {
+      if(!holisticOut.handCount)return;
       state.recordedFrames.push(holisticOut.feat);
       const pct = Math.min(100, Math.round((state.recordedFrames.length / SEQ_LEN) * 100));
       el.recordFrameCount.textContent = `${state.recordedFrames.length} / ${SEQ_LEN}`;
@@ -900,12 +991,11 @@
       return;
     }
 
-    const now = performance.now();
+
 
     // No hands visible -> reset lock and handle auto-pause spacing/punctuation
     if (holisticOut.handCount === 0) {
-      state.frameBuffer = [];
-      state.wristTrail = [];
+      state.candidateStartTime=0;
       state.lockedLabel = null;
       state.candidateLabel = null;
       el.holdProgressBar.style.width = "0%";
@@ -935,16 +1025,17 @@
     state.autoSpaceInserted = false;
     state.autoPeriodInserted = false;
 
-    state.frameBuffer.push(holisticOut.feat);
-    if (state.frameBuffer.length > SEQ_LEN) state.frameBuffer.shift();
-
-    if (holisticOut.domHand) {
-      state.wristTrail.push({ x: holisticOut.domHand[8].x, y: holisticOut.domHand[8].y });
-      if (state.wristTrail.length > 20) state.wristTrail.shift();
-    }
-
     const pred = await classifyWithModelsAndRules(holisticOut);
-    if (!pred) return;
+    if (!pred) {
+      state.candidateLabel=null;
+      state.candidateStartTime=0;
+      if(state.fsmState!=="WAIT_FOR_RELEASE")setFsmState("IDLE");
+      el.liveSignLabel.textContent="—";
+      el.liveSignSource.textContent="No match";
+      el.liveConfidenceText.textContent="—";
+      el.holdProgressBar.style.width="0%";
+      return;
+    }
 
     const confPct = Math.round(pred.confidence * 100);
     el.liveSignLabel.textContent = pred.label;
@@ -1252,15 +1343,15 @@
       // Common ASL Topic-Comment reorderings
       let phrase = filtered.join(" ").toLowerCase();
       phrase = phrase
-        .replace(/thank you/g, "thank you")
-        .replace(/i love you/g, "I love you")
-        .replace(/work i go/g, "I am going to work")
-        .replace(/school i go/g, "I am going to school")
-        .replace(/home i go/g, "I am going home")
-        .replace(/name you what/g, "what is your name")
-        .replace(/you help me/g, "can you help me");
+        .replace(/\bthank you\b/g, "thank you")
+        .replace(/\bi love you\b/g, "I love you")
+        .replace(/\bwork i go\b/g, "I am going to work")
+        .replace(/\bschool i go\b/g, "I am going to school")
+        .replace(/\bhome i go\b/g, "I am going home")
+        .replace(/\bname you what\b/g, "what is your name")
+        .replace(/\byou help me\b/g, "can you help me");
 
-      if (isNegated && !/(not|don't|no)/.test(phrase)) {
+      if (isNegated && !/\b(not|don't|no)\b/.test(phrase)) {
         phrase = phrase.startsWith("i ")
           ? phrase.replace(/^i /, "I do not ")
           : `not ${phrase}`;
@@ -1270,7 +1361,7 @@
         phrase = `${phrase} ${frontedTime}`;
       }
 
-      phrase = phrase.replace(/i/g, "I");
+      phrase = phrase.replace(/\bi\b/g, "I");
       phrase = phrase.charAt(0).toUpperCase() + phrase.slice(1);
       return phrase + (isQuestion ? "?" : ".");
     });
@@ -1297,6 +1388,7 @@
       el.customSignInput.focus();
       return;
     }
+    if(!state.camRunning)return showToast("Start the camera to record a real example.");
     state.isRecordingTake = true;
     state.recordLabel = raw;
     state.recordedFrames = [];
@@ -1305,18 +1397,6 @@
     el.recordFrameCount.textContent = `0 / ${SEQ_LEN}`;
     el.recordProgressBar.style.width = "0%";
 
-    // If camera isn't active, generate a synthetic deterministic take so user can still test pipeline
-    if (!state.camRunning) {
-      const seed = raw.split("").reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-      for (let f = 0; f < SEQ_LEN; f++) {
-        const vec = new Float32Array(FEAT_DIM);
-        for (let k = 0; k < FEAT_DIM; k++) {
-          vec[k] = Math.sin((seed + f * 0.35 + k * 0.2)) * 0.4;
-        }
-        state.recordedFrames.push(vec);
-      }
-      setTimeout(finishRecordingTake, 500);
-    }
   }
 
   async function finishRecordingTake() {
@@ -1523,6 +1603,7 @@
       xTensor.dispose();
       yTensor.dispose();
 
+      state.tfModel?.dispose();
       state.tfModel = model;
       state.tfLabels = labels;
       el.tfjsModelStatus.textContent = `Active (${labels.length} signs)`;
@@ -1535,6 +1616,12 @@
     }
   }
 
+  function modelShape(schema,t){
+    if(schema==='64')return [1,24,64];
+    if(schema!=='161'||!Number.isInteger(t)||t<4||t>256)throw Error('Select 4–256 time steps');
+    return [1,t,161];
+  }
+
   async function loadOnnxModelFile(file) {
     if (typeof ort === "undefined") {
       showToast("ONNX Runtime Web not available.");
@@ -1542,8 +1629,20 @@
     }
     try {
       const buf = await file.arrayBuffer();
-      state.onnxSession = await ort.InferenceSession.create(buf);
-      el.onnxModelStatus.textContent = `Loaded: ${file.name}`;
+      const dims=modelShape(ui('schema').value,Number(ui('steps').value));
+      const session=await ort.InferenceSession.create(buf);
+      try {
+        if(session.inputNames.length!==1 || session.outputNames.length!==1)throw Error('Expected one input and one output');
+        const test=new ort.Tensor('float32',new Float32Array(dims[1]*dims[2]),dims);
+        const out=(await session.run({[session.inputNames[0]]:test}))[session.outputNames[0]];
+        if(out.dims.length!==2 || out.dims[0]!==1 || out.dims[1]<2 || !out.data.every(Number.isFinite))
+          throw Error('Expected finite classifier scores [1, classes]');
+      } catch(error){await session.release?.();throw error;}
+      const old=state.onnxSession;
+      state.onnxSession=session;
+      state.onnxShape=dims;
+      await old?.release?.();
+      el.onnxModelStatus.textContent = `Loaded: ${file.name} [${dims}]`;
       showToast(`ONNX model "${file.name}" ready`);
     } catch (err) {
       el.onnxModelStatus.textContent = `Load failed: ${err.message}`;
@@ -1808,25 +1907,20 @@
   // Separate tracking buffers keep clip analysis out of the live transcript.
   const ui = id => document.getElementById(id);
   function clipReader() {
-    const session = {...state, lastCommittedType:null, frameBuffer:[], wristTrail:[],
+    const session = {...state, lastCommittedType:null, frameBuffer:[], indexTrail:[], pinkyTrail:[],v6Buffer:[],side:null,
       nmm:{noseXHistory:[],noseYHistory:[]}};
     const engine = makeEngine(session);
     return async (results,time) => {
-      const {frameBuffer,wristTrail}=session;
-      const input=engine.extractHolisticFeatureVector(results);
-      if(!input.handCount) {
-        frameBuffer.length=wristTrail.length=0;
-        return {time,hands:0};
-      }
-      frameBuffer.push(input.feat);
-      if(frameBuffer.length>SEQ_LEN) frameBuffer.shift();
-      if(input.domHand) {
-        const {x,y}=input.domHand[8];
-        wristTrail.push({x,y});
-        if(wristTrail.length>20) wristTrail.shift();
-      }
-      const prediction=await engine.classifyWithModelsAndRules(input);
+      const input=engine.track(results,time*1000);
+      const prediction=input.handCount?await engine.classifyWithModelsAndRules(input):null;
       const row={time,hands:input.handCount,...prediction};
+      const frame=input.frame;
+      row.rawLeftObserved=frame.raw[0];
+      row.rawRightObserved=frame.raw[1];
+      Object.defineProperties(row,{
+        leftMask:{enumerable:true,get:()=>frame.f[153]},
+        rightMask:{enumerable:true,get:()=>frame.f[154]}
+      });
       Object.defineProperty(row,'feature',{value:input.feat});
       return row;
     };
@@ -1958,7 +2052,8 @@
           ui('matches').append(btn);
         }
         report((cancelled?'Partial scan. ':'')+rows.filter(r=>r.hands).length+'/'+rows.length+
-          ' frames with hands • '+hits.length+' candidates for review. No automatic translation.');
+          ' frames observed • '+rows.filter(r=>!r.hands&&(r.leftMask||r.rightMask)).length+
+          ' additional frames estimated • '+hits.length+' candidates for review. No automatic translation.');
         ui('learn').disabled=ui('saveLab').disabled=!rows.length;
       }catch(err){console.warn(err);report('Scan failed. Check model access, WebGL and video format, then retry.');}
       finally{
