@@ -9,7 +9,7 @@ function load(now=()=>1000,overrides={}){
   Object.assign(box,overrides);
   const code=src.slice(0,src.indexOf('  // Boot')).replace("if(ui('lab'))setupLab();",'')
     .replace('drawHolisticSkeleton(ctx, canvas.width, canvas.height, results);','');
-  vm.runInNewContext(code+'globalThis.api={acceptedSequence,expressionRuns,practiceSteps,lessons,lessonTokens,cueMatch,startCalibration,sampleFace,LETTERS,bankWords,getPracticePool,addGloss,commitSignToken,editCueRange,expressionText,measureFace,cuesOf,undoLastAction,relativeBeamMass,handFeatures129,BASE_DICTIONARY,lexiconTrie,prefixBonus,agreeLetters,alignSymbols,speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
+  vm.runInNewContext(code+'globalThis.api={makeCaption,captionFile,acceptedSequence,expressionRuns,practiceSteps,lessons,lessonTokens,cueMatch,startCalibration,sampleFace,LETTERS,bankWords,getPracticePool,addGloss,commitSignToken,editCueRange,expressionText,measureFace,cuesOf,undoLastAction,relativeBeamMass,handFeatures129,BASE_DICTIONARY,lexiconTrie,prefixBonus,agreeLetters,alignSymbols,speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
   return box.api;
 }
 const hand=(x=.5)=>Array.from({length:21},(_,i)=>({x:x+i*.003,y:.5-i*.003,z:0}));
@@ -337,10 +337,10 @@ test('Letters mode sends canonical 20 Hz hand sequence through CTC and preserves
   assert.equal(row.label,'LL');
 });
 
-function labHarness(){
+function labHarness(confirm=()=>true){
   const elements={};
   function element(){
-    return {style:{},classList:{add(){},remove(){},toggle(){}},value:'',textContent:'',children:[],
+    return {focus(){},style:{},classList:{add(){},remove(){},toggle(){}},value:'',textContent:'',children:[],
       get valueAsNumber(){return this.value===''?NaN:Number(this.value);},
       append(...btn){this.children.push(...btn);},replaceChildren(){this.children=[];},
       setAttribute(){},querySelectorAll(){return [];},getContext(){return {clearRect(){}};}};
@@ -352,13 +352,13 @@ function labHarness(){
     onResults(fn){this.callback=fn;}
     async send(){this.callback(R);}
   }
-  const a=load(undefined,{document,Holistic,console:{warn(){}}});
+  const a=load(undefined,{window:{innerWidth:1200,confirm},document,Holistic,console:{warn(){}}});
   a.setupLab();
   const video=elements.clip;
   Object.assign(video,{duration:2,readyState:2,async play(){order.push('play');},pause(){order.push('pause');}});
   let time=0;
   Object.defineProperty(video,'currentTime',{get(){return time;},set(t){time=t;this.onseeked?.();}});
-  document.getElementById('rate').value='12';document.getElementById('signName');
+  document.getElementById('rate').value='12';document.getElementById('signName');document.getElementById('captionInput');
   elements.cancelScan.disabled=true;
   return {a,e:elements,order};
 }
@@ -801,4 +801,51 @@ test('v8.1 manual review supports missed signs, editing, skipping, replay and re
   actions.children[1].onclick();assert.equal(e.sequenceText.textContent,'No signs accepted yet.');
   await e.scan.onclick();assert.equal(e.extraGloss.value,'');
   assert.equal(e.sequenceText.textContent,'No signs accepted yet.');
+});
+
+test('v8.2 WebVTT sorts cues, normalizes pasted text, escapes markup and rejects invalid time',()=>{
+  const {makeCaption,captionFile}=load();
+  const late=makeCaption(59.999,60,60,' A & B --> <i>\n\n C ',[],null);
+  const early=makeCaption(0,.5,60,'HI',[late],null);
+  assert.equal(captionFile([late,early]),'WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nHI\n\n00:00:59.999 --> 00:01:00.000\nA &amp; B --&gt; &lt;i&gt;\nC\n');
+  for(const [from,to] of [[-1,.5],[0,61],[0,NaN],[NaN,1],[.1,.1001],[9,1]])
+    assert.throws(()=>makeCaption(from,to,60,'A',[],null));
+  assert.throws(()=>makeCaption(.3,1,60,'A',[early],null),/overlaps/);
+  assert.throws(()=>makeCaption(.5,1,60,'  ',[early],null),/text/);
+  assert.equal(makeCaption(.5,1,60,'A',[early],null).from,500);
+  assert.equal(makeCaption(0,.6,60,'A',[early],early).to,600);
+});
+
+test('v8.2 write and replay without a model, revise, undo removal, and preserve captions on scan',async()=>{
+  const {a,e}=labHarness(()=>false);
+  const v=e.clip;
+  v.onloadeddata();
+  assert.equal(e.captionTools.disabled,false);
+  v.currentTime=.5;e.trimStart.onclick();v.currentTime=1;e.trimEnd.onclick();
+  e.captionInput.value='Hi';e.saveCaption.onclick();
+  assert.equal(e.exportVtt.disabled,false);
+  v.currentTime=.5;v.ontimeupdate();assert.equal(e.captionPreview.textContent,'Hi');
+  v.currentTime=1;v.ontimeupdate();assert.equal(e.captionPreview.textContent,'');
+  const actions=()=>e.captionItems.children[0].children[1].children;
+  e.reviewSpeed.value='.25';actions()[0].onclick();assert.equal(v.playbackRate,.25);assert.equal(v.currentTime,.5);
+  actions()[1].onclick();e.captionInput.value='Hello';e.saveCaption.onclick();
+  assert.equal(e.captionPreview.textContent,'Hello');
+  actions()[2].onclick();assert.equal(e.exportVtt.disabled,true);
+  e.undoCaption.onclick();assert.equal(e.exportVtt.disabled,false);
+  e.clipFile.files=[{}];e.clipFile.onchange();assert.equal(e.captionItems.children.length,1);
+  await e.scan.onclick();assert.equal(e.captionItems.children.length,1);
+  assert.equal(e.captionTools.disabled,false);
+  assert.equal(e.captionItems.children[0].children[0].textContent,'Hello');
+});
+
+test('v8.2 protect pending caption text, preserve trim on replay and report decoding errors',()=>{
+  const {e}=labHarness(()=>false);
+  e.reviewSpeed.value='.75';e.clip.onloadeddata();assert.equal(e.clip.playbackRate,.75);
+  e.clip.currentTime=0;e.trimStart.onclick();e.clip.currentTime=1;e.trimEnd.onclick();
+  e.captionInput.value='First';e.saveCaption.onclick();e.captionInput.value='Work in progress';
+  const controls=e.captionItems.children[0].children[1].children;
+  e.fromSec.value='.25';controls[0].onclick();assert.equal(e.fromSec.value,'.25');
+  controls[1].onclick();e.undoCaption.onclick();assert.equal(e.captionInput.value,'Work in progress');
+  assert.equal(e.captionItems.children.length,1);
+  e.clip.onerror();assert.equal(e.captionTools.disabled,true);assert.match(e.report.textContent,/Cannot decode/);
 });

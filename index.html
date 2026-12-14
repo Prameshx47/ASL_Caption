@@ -7,8 +7,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ASL Studio" />
   <meta name="theme-color" content="#0b101b" />
-  <title>ASL Live Caption Studio v8.1 — Mobile &amp; iOS Safari</title>
-  <link rel="stylesheet" href="style.css?v=81" />
+  <title>ASL Live Caption Studio v8.2 — Mobile &amp; iOS Safari</title>
+  <link rel="stylesheet" href="style.css?v=82" />
 
   <!-- MediaPipe Holistic & TensorFlow.js / ONNX Runtime Web -->
   <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js" crossorigin="anonymous"></script>
@@ -24,7 +24,7 @@
   <!-- Top App Header -->
   <header class="app-header">
     <div class="brand-group">
-      <div class="brand-badge">ASL v8.1</div>
+      <div class="brand-badge">ASL v8.2</div>
       <div>
         <h1>ASL Live Caption Studio</h1>
         <p class="subtitle">Holistic Motion AI &bull; On-device processing</p>
@@ -46,20 +46,19 @@
   </header>
 
 <details id="lab">
-<summary>Video lab <small>  /  Review continuous signing & facial cues</small></summary>
+<summary>Video lab <small>  /  Review signs, facial cues & timed captions</small></summary>
 <div class="labgrid">
 <div>
 <label>01 &nbsp; Select a local recording<input id="clipFile" type="file" accept="video/*"></label>
 <video id="clip" webkit-playsinline playsinline muted controls preload="auto"></video>
+<div id="captionPreview" aria-label="Current English caption" hidden></div>
+<div class="labrow"><label>Review speed <select id="reviewSpeed">
+<option value=".25">0.25×</option><option value=".5" selected>0.5×</option><option value=".75">0.75×</option><option value="1">1×</option></select></label>
+<span id="reviewClock">0.000 s</span></div>
 <div class="labrow"><select id="rate" aria-label="Samples per second"><option value="6">6 fps · Review only</option><option selected value="12">12 fps · Standard</option><option value="24">24 fps · Detailed</option></select>
 <button id="scan" disabled>Analyze clip</button><button id="cancelScan" disabled>Stop</button></div>
 <progress id="done" value="0" max="1"></progress>
 <p role="status" id="report">Up to 60 seconds. Video stays on this device. Model files load online.</p>
-</div>
-<div>
-<strong>02 &nbsp; Inspect candidate signs</strong>
-<p>Tap a match to replay at half speed. Scores reflect rule or model strength, not accuracy. Rapid movements can be missed.</p>
-<div id="timeline" role="group" aria-label="Candidate timeline"></div>
 <fieldset id="reviewTools" tabindex="0">
 <legend>Review and trim</legend>
 <div class="labrow"><button id="prevFrame">← Previous</button><button id="nextFrame">Next →</button></div>
@@ -67,6 +66,23 @@
 <div class="labrow"><button id="trimStart">Set start</button><button id="trimEnd">Set end</button><button id="playTrim">Preview trim</button></div>
 <div class="labrow"><label>Start (s)<input id="fromSec" type="number" min="0" step=".001"></label><label>End (s)<input id="toSec" type="number" min="0" step=".001"></label></div>
 </fieldset>
+<details id="captionStudio">
+<summary>Write captions · WebVTT</summary>
+<p>Use Set start and Set end above. Type your English caption, then save it. This works without a scan. Export before changing videos or closing the page.</p>
+<fieldset id="captionTools" disabled>
+<legend>Timed English captions</legend>
+<label>Caption text<textarea rows="2" id="captionInput" maxlength="500" placeholder="Type a caption for this time range"></textarea></label>
+<div class="labrow"><button id="saveCaption">Add caption</button><button id="cancelCaption" hidden>Cancel edit</button><button id="undoCaption" disabled>Undo</button></div>
+<p id="captionStatus" role="status"></p>
+<div id="captionItems"></div>
+<button id="exportVtt" disabled>Download captions · VTT</button>
+</fieldset></details>
+</div>
+<div>
+<strong>02 &nbsp; Inspect candidate signs</strong>
+<p>Tap a match to replay at your review speed. Scores reflect rule or model strength, not accuracy. Rapid movements can be missed.</p>
+<div id="timeline" role="group" aria-label="Candidate timeline"></div>
+
 <div id="matches"></div>
 <section id="sequenceReview" hidden aria-label="Sequence review">
   <strong>Expression timeline</strong>
@@ -467,6 +483,6 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="script.js?v=81"></script>
+  <script src="script.js?v=82"></script>
 </body>
 </html>

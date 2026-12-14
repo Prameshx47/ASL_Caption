@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v8.1 — Mobile & iOS Safari Engine
+   ASL Live Caption Studio v8.2 — Mobile & iOS Safari Engine
    - MediaPipe Holistic (Face, Upper-Body Pose, & Dual Hands)
    - 24-Frame x 64-Float Temporal Motion Sequences (DTW + TF.js 1D-CNN + ONNX)
    - Release-Locked Finite State Machine (IDLE -> DETECTING -> COMMITTED -> WAIT_FOR_RELEASE)
@@ -3038,11 +3038,115 @@
       .sort((a,b)=>a.start-b.start).map(e=>e.gloss.trim()).join(' ');
   }
 
+  function makeCaption(start,end,duration,text,items,editing){
+    const from=Math.round(start*1000),to=Math.round(end*1000);
+    const body=text.replace(/\r\n?/g,'\n').split('\n').map(s=>s.trim()).filter(Boolean).join('\n');
+    if(!body)throw Error('Enter caption text.');
+    if(![start,end,duration].every(Number.isFinite)||start<0||from>=to||to>Math.round(duration*1000))
+      throw Error('Set a start and a later end within the video.');
+    if(items.some(c=>c!==editing&&c.from<to&&c.to>from))
+      throw Error('This time overlaps another caption. Adjust the trim or edit the existing caption.');
+    return {from,to,body};
+  }
+  function cueClock(ms){
+    const pad=n=>String(n).padStart(2,'0');
+    return pad(Math.floor(ms/3600000))+':'+pad(Math.floor(ms/60000)%60)+':'+pad(Math.floor(ms/1000)%60)+'.'+String(ms%1000).padStart(3,'0');
+  }
+  function captionFile(items){
+    const escape=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+    return 'WEBVTT\n\n'+[...items].sort((a,b)=>a.from-b.from)
+      .map(c=>cueClock(c.from)+' --> '+cueClock(c.to)+'\n'+escape(c.body)).join('\n\n')+'\n';
+  }
+
   function setupLab(){
     const video=ui('clip'),file=ui('clipFile'),scan=ui('scan'),stop=ui('cancelScan');
     let url, cancelled=false, rows=[], hits=[], fps, replayEnd=null;
     const markers=ui('timeline');
     let runs=[],entries=[];
+    let captions=[],editing=null,history=[],cards=[];
+    const speed=()=>Number(ui('reviewSpeed').value)||.5;
+    ui('reviewSpeed').onchange=()=>{video.playbackRate=speed();};
+    const captionStatus=text=>ui('captionStatus').textContent=text;
+    function captionAtPlayhead(){
+      const ms=Math.round(video.currentTime*1000);
+      ui('reviewClock').textContent=(ms/1000).toFixed(3)+' s';
+      const current=captions.find(c=>c.from<=ms&&ms<c.to);
+      ui('captionPreview').hidden=!captions.length;
+      ui('captionPreview').textContent=current?.body||'';
+      cards.forEach((card,i)=>card.setAttribute('aria-current',String(captions[i]===current)));
+    }
+    function canLeaveCaption(){
+      return ui('captionInput').value===(editing?.body||'')||window.confirm('Discard the unsaved caption text?');
+    }
+    function finishEdit(){
+      editing=null;ui('captionInput').value='';
+      ui('saveCaption').textContent='Add caption';ui('cancelCaption').hidden=true;
+    }
+    function renderCaptions(){
+      const list=ui('captionItems');list.replaceChildren();cards=[];
+      ui('exportVtt').disabled=!captions.length;
+      ui('undoCaption').disabled=!history.length;
+      for(const c of captions){
+        const card=document.createElement('article'),body=document.createElement('p');
+        const actions=document.createElement('div');actions.className='labrow';
+        const when=cueClock(c.from).slice(3)+' – '+cueClock(c.to).slice(3);
+        body.textContent=c.body;
+        const setTrim=()=>{
+          ui('fromSec').value=(c.from/1000).toFixed(3);ui('toSec').value=(c.to/1000).toFixed(3);
+          video.currentTime=c.from/1000;
+        };
+        function action(label,fn){
+          const btn=document.createElement('button');btn.textContent=label;
+          btn.setAttribute('aria-label',label==='Play'?'Play '+when:label+' caption at '+when);
+          btn.onclick=fn;actions.append(btn);
+        }
+        action('Play',()=>{
+          revealPlayer();video.currentTime=c.from/1000;
+          video.playbackRate=speed();replayEnd=c.to/1000;
+          video.play().catch(()=>report('Tap Play to preview.'));
+        });
+        action('Edit',()=>{
+          if(c===editing){ui('captionInput').focus();return;}
+          if(!canLeaveCaption())return;
+          video.pause();replayEnd=null;setTrim();editing=c;
+          ui('captionInput').value=c.body;ui('cancelCaption').hidden=false;
+          ui('saveCaption').textContent='Save changes';captionStatus('Editing '+when);
+          ui('captionInput').focus();
+        });
+        action('Delete',()=>{
+          if(c===editing&&!canLeaveCaption())return;
+          remember();captions=captions.filter(item=>item!==c);
+          if(editing===c)finishEdit();
+          renderCaptions();captionStatus('Caption removed. Use Undo to restore it.');
+          ui('undoCaption').focus();
+        });
+        card.append(body,actions);card.setAttribute('aria-label',when);
+        const time=document.createElement('small');time.textContent=when;card.append(time);
+        cards.push(card);list.append(card);
+      }
+      captionAtPlayhead();
+    }
+    function remember(){history.push(captions);if(history.length>30)history.shift();}
+    ui('saveCaption').onclick=()=>{
+      const field=ui('captionInput');
+      let cue;
+      try{cue=makeCaption(ui('fromSec').valueAsNumber,ui('toSec').valueAsNumber,video.duration,field.value,captions,editing);}
+      catch(err){captionStatus(err.message);return;}
+      remember();captions=[...captions.filter(c=>c!==editing),cue].sort((a,b)=>a.from-b.from);
+      finishEdit();renderCaptions();captionStatus(captions.length+' saved in this tab. Choose a new range or download VTT.');
+    };
+    ui('cancelCaption').onclick=()=>{finishEdit();captionStatus('Edit cancelled.');};
+    ui('undoCaption').onclick=()=>{
+      if(!history.length||!canLeaveCaption())return;
+      captions=history.pop();finishEdit();renderCaptions();captionStatus('Last caption change undone.');
+    };
+    ui('exportVtt').onclick=()=>{
+      if(!captions.length)return;
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(new Blob([captionFile(captions)],{type:'text/vtt;charset=utf-8'}));
+      a.download='reviewed-captions.vtt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+      captionStatus(captions.length+' saved captions included. Unsaved typing stays in the editor.');
+    };
     function clearSequence(){
       runs=[];entries=[];
       ui('sequenceReview').hidden=true;
@@ -3050,10 +3154,15 @@
       ui('decisionList').replaceChildren();ui('cueRuns').replaceChildren();
       ui('sequenceText').textContent='';
     }
+    function revealPlayer(){
+      const rect=video.getBoundingClientRect?.();
+      if(rect&&(rect.top<0||rect.bottom>window.innerHeight))video.scrollIntoView({block:'center'});
+    }
     function playRange(start,end){
+      revealPlayer();
       ui('fromSec').value=start.toFixed(3);
       ui('toSec').value=end.toFixed(3);
-      video.currentTime=Math.max(0,start-.25);video.playbackRate=.5;
+      video.currentTime=Math.max(0,start-.25);video.playbackRate=speed();
       replayEnd=Math.min(video.duration,end+.25);
       video.play().catch(()=>report('Tap Play to review this moment.'));
     }
@@ -3127,7 +3236,7 @@
     ui('prevFrame').onclick=()=>step(-1);
     ui('nextFrame').onclick=()=>step(1);
     video.onkeydown=ui('reviewTools').onkeydown=e=>{
-      if(e.target?.tagName==='INPUT')return;
+      if(['INPUT','TEXTAREA','SELECT'].includes(e.target?.tagName))return;
       if(e.key!=='ArrowLeft' && e.key!=='ArrowRight')return;
       e.preventDefault();
       step(e.key==='ArrowLeft'?-1:1);
@@ -3138,9 +3247,9 @@
     ui('playTrim').onclick=()=>{
       const start=ui('fromSec').valueAsNumber,end=ui('toSec').valueAsNumber;
       if(!(start>=0 && end>start && end<=video.duration+.001))return report('Choose a valid start and end.');
-      replayEnd=end;
+      revealPlayer();replayEnd=end;
       video.currentTime=start;
-      video.playbackRate=1;
+      video.playbackRate=speed();
       video.play().catch(()=>report('Tap Play to preview.'));
     };
     const report=s=>ui('report').textContent=s;
@@ -3157,16 +3266,26 @@
     }
     compare();
     video.ontimeupdate=()=>{
+      if(!stop.disabled)return;
+      captionAtPlayhead();
       if(replayEnd!==null && video.currentTime>=replayEnd){video.pause();replayEnd=null;}
     };
     video.onloadeddata=()=>{
+      video.playbackRate=speed();
+      ui('captionTools').disabled=!(video.duration>0 && video.duration<=60);
       scan.disabled=!(video.duration>0 && video.duration<=60);
       report(scan.disabled?'Choose a clip up to 60 seconds.':video.duration.toFixed(2)+' seconds • Ready');
     };
-    video.onerror=()=>{scan.disabled=true;report('Cannot decode this file. Try a browser-compatible MP4.');};
+    video.onerror=()=>{scan.disabled=ui('captionTools').disabled=true;report('Cannot decode this file. Try a browser-compatible MP4.');};
     file.onchange=()=>{
       if(!file.files.length)return;
+      if((captions.length||ui('captionInput').value.trim()||entries.some(e=>e.decision!=='pending'||e.gloss!==e.label)||['draft','truth','pixel'].some(k=>ui(k).value.trim())) &&
+        !window.confirm('Changing recordings clears review edits and captions. Cancel to export them first.')){
+        file.value='';return;
+      }
       if(url)URL.revokeObjectURL(url);
+      captions=[];history=[];finishEdit();renderCaptions();captionStatus('');
+      ui('captionTools').disabled=true;
       rows=[];hits=[];replayEnd=null;clearSequence();
       ui('matches').replaceChildren();markers.replaceChildren();
       for(const k of ['draft','pixel','truth','signName','fromSec','toSec'])ui(k).value='';
@@ -3202,9 +3321,10 @@
     }
     scan.onclick=async()=>{
       if(state.camRunning || state.isRecordingTake){report('Stop camera and recording first.');return;}
+      if(entries.some(e=>e.decision!=='pending'||e.gloss!==e.label)&&!window.confirm('Rescanning clears sign decisions. Cancel to export JSON first. Timed captions stay in this tab.'))return;
       const previous=el.btnStartCam.disabled;
       el.btnStartCam.disabled=scan.disabled=file.disabled=ui('rate').disabled=ui('learn').disabled=ui('saveLab').disabled=true;
-      ui('reviewTools').disabled=true;
+      ui('reviewTools').disabled=ui('captionTools').disabled=ui('reviewSpeed').disabled=true;
       el.onnxFileInput.disabled=el.onnxLabelsInput.disabled=true;
       cancelled=false;stop.disabled=false;video.pause();video.controls=false;replayEnd=null;
       fps=Number(ui('rate').value);rows=[];hits=[];clearSequence();ui('matches').replaceChildren();markers.replaceChildren();
@@ -3233,9 +3353,10 @@
           const btn=document.createElement('button');
           btn.textContent=h.start.toFixed(2)+'s · '+h.label+' · '+h.score+'/100';
           btn.onclick=()=>{
+            revealPlayer();
             ui('fromSec').value=h.start.toFixed(3);
             ui('toSec').value=Math.min(video.duration,h.end+1/fps).toFixed(3);
-            video.currentTime=Math.max(0,h.start-.25);video.playbackRate=.5;
+            video.currentTime=Math.max(0,h.start-.25);video.playbackRate=speed();
             replayEnd=Math.min(video.duration,h.end+.35);
             video.play().catch(()=>report('Tap Play to review the selected moment.'));
           };
@@ -3254,7 +3375,7 @@
         ui('learn').disabled=ui('saveLab').disabled=!rows.length;
       }catch(err){console.warn(err);report('Scan failed. Check model access, WebGL and video format, then retry.');}
       finally{
-        ui('reviewTools').disabled=false;
+        ui('reviewTools').disabled=ui('captionTools').disabled=ui('reviewSpeed').disabled=false;
         el.onnxFileInput.disabled=el.onnxLabelsInput.disabled=false;
         stop.disabled=true;
         try{await tracker?.close();}catch{}
@@ -3265,7 +3386,7 @@
     };
     ui('saveLab').onclick=()=>{
       const data={fps,duration:video.duration,partial:rows.length<Math.ceil(video.duration*fps),
-        frames:rows,candidates:hits,expressionRuns:runs,reviewDecisions:entries,acceptedGloss:acceptedSequence(entries),reviewed:ui('draft').value,pixelManual:ui('pixel').value,
+        frames:rows,candidates:hits,englishCaptionsMs:captions,expressionRuns:runs,reviewDecisions:entries,acceptedGloss:acceptedSequence(entries),reviewed:ui('draft').value,pixelManual:ui('pixel').value,
         reference:ui('truth').value,wordErrorPercent:compare()};
       const a=document.createElement('a');
       a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));

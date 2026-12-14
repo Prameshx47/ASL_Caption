@@ -1,6 +1,14 @@
-# ASL Live Caption Studio v8.1
+# ASL Live Caption Studio v8.2
 
 Experimental ASL candidate recognition for a live camera or a local video. Inspect the read-only raw gloss and review the English draft for errors. English output uses phrase rules. No trained ASL, fingerspelling or translation weights are bundled.
+
+## v8.2 • Timed captions
+
+Open Video lab and choose a recording of up to 60 seconds. Set the start and end using the playhead or enter the seconds. Open **Write captions**, enter an English caption and choose **Add caption**. No tracking scan or model is required for this step. Captions appear below the video to leave the face and hands visible. The replay controls support quarter, half, three-quarter and regular speed. Select a caption’s Play button to replay it. Choose Edit to revise text or timing. Undo retains up to 30 caption changes in this tab.
+
+Download the **VTT** file before changing clips or closing the tab. It includes saved English captions only. Cue times use millisecond precision. This editor requires one caption at a time and allows adjacent captions. Scanning preserves these captions. JSON review exports also include saved captions in milliseconds. The English draft and ASL gloss remain separate.
+
+Design references include the [W3C accessible media player guidance](https://www.w3.org/WAI/media/av/player/) and [WebVTT format](https://www.w3.org/TR/webvtt/).
 
 ## v8.1 • Review continuous signing
 
