@@ -7,8 +7,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ASL Studio" />
   <meta name="theme-color" content="#0b101b" />
-  <title>ASL Live Caption Studio v8.0 — Mobile &amp; iOS Safari</title>
-  <link rel="stylesheet" href="style.css?v=80" />
+  <title>ASL Live Caption Studio v8.1 — Mobile &amp; iOS Safari</title>
+  <link rel="stylesheet" href="style.css?v=81" />
 
   <!-- MediaPipe Holistic & TensorFlow.js / ONNX Runtime Web -->
   <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js" crossorigin="anonymous"></script>
@@ -24,7 +24,7 @@
   <!-- Top App Header -->
   <header class="app-header">
     <div class="brand-group">
-      <div class="brand-badge">ASL v8.0</div>
+      <div class="brand-badge">ASL v8.1</div>
       <div>
         <h1>ASL Live Caption Studio</h1>
         <p class="subtitle">Holistic Motion AI &bull; On-device processing</p>
@@ -46,7 +46,7 @@
   </header>
 
 <details id="lab">
-<summary>Video lab <small>  /  Review signs & compare transcripts</small></summary>
+<summary>Video lab <small>  /  Review continuous signing & facial cues</small></summary>
 <div class="labgrid">
 <div>
 <label>01 &nbsp; Select a local recording<input id="clipFile" type="file" accept="video/*"></label>
@@ -68,6 +68,22 @@
 <div class="labrow"><label>Start (s)<input id="fromSec" type="number" min="0" step=".001"></label><label>End (s)<input id="toSec" type="number" min="0" step=".001"></label></div>
 </fieldset>
 <div id="matches"></div>
+<section id="sequenceReview" hidden aria-label="Sequence review">
+  <strong>Expression timeline</strong>
+  <p id="faceCoverage"></p>
+  <div id="cueRuns" aria-label="Replay facial cues or gaps"></div>
+  <p>Tap a time to replay. Face cues may span several signs. Check the movement in context before interpreting it.</p>
+  <strong>Review the sequence</strong>
+  <p id="reviewProgress" role="status"></p>
+  <div id="decisionList"></div>
+  <label>Missed a sign? Set start and end above, then type its gloss.
+    <input id="extraGloss" maxlength="80" autocomplete="off" placeholder="e.g. TOMORROW">
+  </label>
+  <button id="insertGloss">Add at trim</button>
+  <p id="insertStatus" role="status"></p>
+  <output id="sequenceText" aria-label="Accepted sequence"></output>
+  <p>Accepted signs stay in time order, separate from your English draft. Export JSON before rescanning or changing clips.</p>
+</section>
 <details><summary>Teach a sign from this clip</summary>
 <p>Choose 1.15–4 seconds at 12 or 24 fps. The last 1.15 seconds of tracked movement are saved. Saving adds motion features to your local training library. Use different clips for testing.</p>
 <label>Sign label<input id="signName" maxlength="40"></label>
@@ -451,6 +467,6 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="script.js?v=80"></script>
+  <script src="script.js?v=81"></script>
 </body>
 </html>

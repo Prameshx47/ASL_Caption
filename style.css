@@ -1111,3 +1111,13 @@ html, body {
 #coachPhrase,#coachStatus {color:#bbcee5;font-size:.88rem;}
 #coachStatus {margin-top:8px;}
 #coachStatus.seen {color:#81f3cc;font-weight:700;}
+
+#sequenceReview[hidden]{display:none}
+#sequenceReview{background:#101d2c;border:1px solid #40536b;border-radius:14px;padding:16px;margin:16px 0;overflow-wrap:anywhere}
+#cueRuns,#decisionList{max-height:18rem;overflow:auto;margin:.8rem 0;display:grid;gap:8px}
+#cueRuns button{text-align:left;color:#83efd8}
+#cueRuns .face-gap{color:#ffce8d}
+#decisionList article{background:#1b2c41;padding:12px;border-radius:10px;min-width:0}
+#decisionList article p{color:#d6e4f2;font-size:.93rem}
+#decisionList button[aria-pressed=true]{background:#83efd8;color:#102533;font-weight:700}
+#sequenceReview #sequenceText{padding:12px;border-left:3px solid #83efd8;background:#0a1421}

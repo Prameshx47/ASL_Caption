@@ -9,7 +9,7 @@ function load(now=()=>1000,overrides={}){
   Object.assign(box,overrides);
   const code=src.slice(0,src.indexOf('  // Boot')).replace("if(ui('lab'))setupLab();",'')
     .replace('drawHolisticSkeleton(ctx, canvas.width, canvas.height, results);','');
-  vm.runInNewContext(code+'globalThis.api={practiceSteps,lessons,lessonTokens,cueMatch,startCalibration,sampleFace,LETTERS,bankWords,getPracticePool,addGloss,commitSignToken,editCueRange,expressionText,measureFace,cuesOf,undoLastAction,relativeBeamMass,handFeatures129,BASE_DICTIONARY,lexiconTrie,prefixBonus,agreeLetters,alignSymbols,speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
+  vm.runInNewContext(code+'globalThis.api={acceptedSequence,expressionRuns,practiceSteps,lessons,lessonTokens,cueMatch,startCalibration,sampleFace,LETTERS,bankWords,getPracticePool,addGloss,commitSignToken,editCueRange,expressionText,measureFace,cuesOf,undoLastAction,relativeBeamMass,handFeatures129,BASE_DICTIONARY,lexiconTrie,prefixBonus,agreeLetters,alignSymbols,speakText,togglePartnerMic,setupLab,scoreTemplates,workerChannel,openModel,templateMatches,splitTakes,metrics,evaluate,fitTemperature,savePersonal,restorePersonal,trainTfjsModel,latestQueue,resampleSequence,activePose,uncertain,distribution,decodeCTC,stepTime,primeVideo,accuracyText,processFrame,initHolisticIfNeeded,ort,makeEngine,stopActiveStream,exclusive,loadOnnxModelFile,loadOnnxLabelsFile,LABEL_REGEX,canonicalizeFingerspellingHand,ctcGreedyDecode,ctcPrefixBeamDecode,characterErrorRate,state,track,clipReader,segments,translateGlossToEnglish,wordError,flattenFrameBuffer,modelShape,onHolisticResults};})();',box);
   return box.api;
 }
 const hand=(x=.5)=>Array.from({length:21},(_,i)=>({x:x+i*.003,y:.5-i*.003,z:0}));
@@ -342,7 +342,7 @@ function labHarness(){
   function element(){
     return {style:{},classList:{add(){},remove(){},toggle(){}},value:'',textContent:'',children:[],
       get valueAsNumber(){return this.value===''?NaN:Number(this.value);},
-      append(btn){this.children.push(btn);},replaceChildren(){this.children=[];},
+      append(...btn){this.children.push(...btn);},replaceChildren(){this.children=[];},
       setAttribute(){},querySelectorAll(){return [];},getContext(){return {clearRect(){}};}};
   }
   const document={createElement:element,getElementById:id=>elements[id]??=element()};
@@ -761,4 +761,44 @@ test('v8 search includes the new categories and removes duplicates',()=>{
   assert.equal(new Set(words).size,words.length);
   assert.ok(a.bankWords('Access & advocacy','tactile').includes('TACTILE'));
   assert.ok(a.bankWords('Campus life','wait').includes('WAITLIST'));
+});
+
+test('v8.1 expression intervals cross sign boundaries and split at tracking gaps',()=>{
+  const a=load();
+  const rows=Array.from({length:9},(_,i)=>({time:i/12,faceVisible:i!==4&&i!==5,
+    label:i<2?'I':'GO',expressions:i===8?['browRaise','headShake']:['browRaise']}));
+  const runs=a.expressionRuns(rows,12,.73);
+  assert.equal(runs.length,3);
+  assert.equal(runs[0].samples,4);
+  assert.equal(runs[1].key,'faceGap');
+  assert.equal(runs[2].end,.73);
+  assert.equal(a.acceptedSequence([{start:1,gloss:'GO',decision:'keep'},{start:0,gloss:'I',decision:'keep'},
+    {start:.5,gloss:'HELP',decision:'pending'},{start:2,gloss:'GO',decision:'keep'}]),'I GO GO');
+});
+test('v8.1 video face visibility and no stale facial cues after dropout',async()=>{
+  const read=load().clipReader();
+  assert.equal((await read(face(),0)).faceVisible,true);
+  assert.ok((await read(face(.5,.05),.1)).expressions.includes('browRaise'));
+  const missing=await read({},.2);
+  assert.equal(missing.faceVisible,false);
+  assert.equal(missing.expressions.length,0);
+});
+test('v8.1 manual review supports missed signs, editing, skipping, replay and reset',async()=>{
+  const {e}=labHarness();
+  await e.scan.onclick();
+  assert.equal(e.sequenceReview.hidden,false);
+  e.cueRuns.children[0].onclick();
+  assert.equal(e.clip.playbackRate,.5);
+  e.extraGloss.value='HELLO';e.toSec.value='3';e.insertGloss.onclick();
+  assert.ok(e.insertStatus.textContent.includes('valid trim'));
+  e.toSec.value='1';e.insertGloss.onclick();
+  assert.equal(e.sequenceText.textContent,'HELLO');
+  const [,cue,field,actions]=e.decisionList.children[0].children;
+  assert.match(cue.textContent,/out of view/);
+  field.value='HI';field.oninput();
+  assert.equal(e.sequenceText.textContent,'No signs accepted yet.');
+  actions.children[0].onclick();assert.equal(e.sequenceText.textContent,'HI');
+  actions.children[1].onclick();assert.equal(e.sequenceText.textContent,'No signs accepted yet.');
+  await e.scan.onclick();assert.equal(e.extraGloss.value,'');
+  assert.equal(e.sequenceText.textContent,'No signs accepted yet.');
 });

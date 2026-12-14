@@ -1,5 +1,5 @@
 /* ==========================================================================
-   ASL Live Caption Studio v8.0 — Mobile & iOS Safari Engine
+   ASL Live Caption Studio v8.1 — Mobile & iOS Safari Engine
    - MediaPipe Holistic (Face, Upper-Body Pose, & Dual Hands)
    - 24-Frame x 64-Float Temporal Motion Sequences (DTW + TF.js 1D-CNN + ONNX)
    - Release-Locked Finite State Machine (IDLE -> DETECTING -> COMMITTED -> WAIT_FOR_RELEASE)
@@ -2886,7 +2886,7 @@
     return async (results,time) => {
       const input=engine.track(results,time*1000);
       const prediction=input.handCount&&!input.occluded?await engine.classifyWithModelsAndRules(input):null;
-      const row={time,hands:input.handCount,expressions:cuesOf(session.nmm),...prediction};
+      const row={time,hands:input.handCount,faceVisible:!!session.nmm.faceVisible,expressions:cuesOf(session.nmm),...prediction};
       const frame=input.frame;
       row.rawLeftObserved=frame.raw[0];
       row.rawRightObserved=frame.raw[1];
@@ -3013,10 +3013,111 @@
     finally { video.pause(); }
   }
 
+  // Half-open sample intervals let a facial cue span multiple hand candidates.
+  function expressionRuns(rows,fps,duration){
+    const runs=[], active=new Map();
+    for(const row of rows){
+      const keys=row.faceVisible?row.expressions:['faceGap'];
+      for(const key of active.keys())if(!keys.includes(key))active.delete(key);
+      for(const key of keys){
+        let run=active.get(key);
+        if(!run || row.time-run.end>.5/fps){
+          run={key,start:row.time,end:row.time,samples:0};
+          runs.push(run);
+          active.set(key,run);
+        }
+        run.end=Math.min(duration,row.time+1/fps);
+        run.samples++;
+      }
+    }
+    return runs.filter(r=>r.samples>=Math.max(2,Math.ceil(.12*fps)));
+  }
+
+  function acceptedSequence(entries){
+    return entries.filter(e=>e.decision==='keep'&&e.gloss.trim())
+      .sort((a,b)=>a.start-b.start).map(e=>e.gloss.trim()).join(' ');
+  }
+
   function setupLab(){
     const video=ui('clip'),file=ui('clipFile'),scan=ui('scan'),stop=ui('cancelScan');
     let url, cancelled=false, rows=[], hits=[], fps, replayEnd=null;
     const markers=ui('timeline');
+    let runs=[],entries=[];
+    function clearSequence(){
+      runs=[];entries=[];
+      ui('sequenceReview').hidden=true;
+      ui('extraGloss').value=ui('insertStatus').textContent='';
+      ui('decisionList').replaceChildren();ui('cueRuns').replaceChildren();
+      ui('sequenceText').textContent='';
+    }
+    function playRange(start,end){
+      ui('fromSec').value=start.toFixed(3);
+      ui('toSec').value=end.toFixed(3);
+      video.currentTime=Math.max(0,start-.25);video.playbackRate=.5;
+      replayEnd=Math.min(video.duration,end+.25);
+      video.play().catch(()=>report('Tap Play to review this moment.'));
+    }
+    const interval=e=>e.start.toFixed(2)+'–'+e.end.toFixed(2)+'s';
+    const cueLabel=k=>k==='faceGap'?'Face out of view':cueNames[k];
+    function updateProgress(){
+      const count=key=>entries.filter(e=>e.decision===key).length;
+      ui('reviewProgress').textContent=count('pending')+' pending · '+count('keep')+' kept · '+count('skip')+' skipped';
+      ui('sequenceText').textContent=acceptedSequence(entries)||'No signs accepted yet.';
+    }
+    function renderDecisions(){
+      const list=ui('decisionList');list.replaceChildren();
+      entries.sort((a,b)=>a.start-b.start);
+      for(const e of entries){
+        const card=document.createElement('article'), replay=document.createElement('button');
+        replay.textContent=interval(e)+' · '+(e.manual?'Manual':e.label+' · '+e.score+'/100');
+        replay.onclick=()=>playRange(e.start,e.end);
+        const cues=document.createElement('p');
+        const overlapping=runs.filter(r=>r.start<e.end-1e-6&&r.end>e.start+1e-6);
+        cues.textContent=[...new Set(overlapping.map(r=>cueLabel(r.key)))].join(' · ')||'No sustained face cue';
+        const field=document.createElement('input');field.value=e.gloss;field.maxLength=80;
+        field.setAttribute('aria-label','Gloss at '+interval(e));
+        const actions=document.createElement('div');actions.className='labrow';
+        const keep=document.createElement('button'), skip=document.createElement('button');
+        function refresh(){
+          keep.disabled=!e.gloss.trim();
+          keep.textContent=e.decision==='keep'?'Kept · undo':'Keep';
+          skip.textContent=e.decision==='skip'?'Skipped · undo':'Skip';
+          keep.setAttribute('aria-pressed',String(e.decision==='keep'));
+          skip.setAttribute('aria-pressed',String(e.decision==='skip'));
+        }
+        for(const [btn,key] of [[keep,'keep'],[skip,'skip']]){
+          btn.onclick=()=>{e.decision=e.decision===key?'pending':key;refresh();updateProgress();};
+          actions.append(btn);
+        }
+        field.oninput=()=>{e.gloss=field.value;e.decision='pending';refresh();updateProgress();};
+        refresh();card.append(replay,cues,field,actions);list.append(card);
+      }
+      updateProgress();
+    }
+    function showSequence(){
+      if(!rows.length)return;
+      runs=expressionRuns(rows,fps,video.duration);
+      ui('sequenceReview').hidden=false;
+      ui('faceCoverage').textContent='Face tracked in '+rows.filter(r=>r.faceVisible).length+' of '+rows.length+' samples · '+runs.length+' sustained cues or gaps';
+      for(const r of runs){
+        const btn=document.createElement('button');
+        btn.textContent=interval(r)+' · '+cueLabel(r.key);
+        if(r.key==='faceGap')btn.className='face-gap';
+        btn.onclick=()=>playRange(r.start,r.end);
+        ui('cueRuns').append(btn);
+      }
+      entries=hits.map(h=>({...h,end:Math.min(video.duration,h.end+1/fps),gloss:h.label,decision:'pending',manual:false}));
+      renderDecisions();
+    }
+    ui('insertGloss').onclick=()=>{
+      const start=ui('fromSec').valueAsNumber,end=ui('toSec').valueAsNumber,gloss=ui('extraGloss').value.trim();
+      const status=ui('insertStatus');
+      if(!gloss||!(start>=0&&end>start&&end<=Math.min(video.duration,rows.length/fps)+.00051))
+        return status.textContent='Enter a gloss and a valid trim within the scanned portion.';
+      entries.push({start,end:Math.min(end,video.duration,rows.length/fps),gloss,decision:'keep',manual:true});
+      ui('extraGloss').value='';status.textContent='Added '+gloss+'.';
+      renderDecisions();
+    };
     function step(direction){
       if(!Number.isFinite(video.duration)||!stop.disabled)return;
       video.pause();
@@ -3066,7 +3167,7 @@
     file.onchange=()=>{
       if(!file.files.length)return;
       if(url)URL.revokeObjectURL(url);
-      rows=[];hits=[];replayEnd=null;
+      rows=[];hits=[];replayEnd=null;clearSequence();
       ui('matches').replaceChildren();markers.replaceChildren();
       for(const k of ['draft','pixel','truth','signName','fromSec','toSec'])ui(k).value='';
       ui('learnStatus').textContent='';
@@ -3106,7 +3207,7 @@
       ui('reviewTools').disabled=true;
       el.onnxFileInput.disabled=el.onnxLabelsInput.disabled=true;
       cancelled=false;stop.disabled=false;video.pause();video.controls=false;replayEnd=null;
-      fps=Number(ui('rate').value);rows=[];hits=[];ui('matches').replaceChildren();markers.replaceChildren();
+      fps=Number(ui('rate').value);rows=[];hits=[];clearSequence();ui('matches').replaceChildren();markers.replaceChildren();
       const count=Math.ceil(video.duration*fps);
       ui('done').value=0;report('Loading motion tracking…');
       let tracker;
@@ -3127,7 +3228,7 @@
           ui('done').value=rows.length/count;
           report('Analyzing frame '+rows.length+' of '+count);
         }
-        hits=segments(rows,fps);
+        hits=segments(rows,fps);showSequence();
         for(const h of hits){
           const btn=document.createElement('button');
           btn.textContent=h.start.toFixed(2)+'s · '+h.label+' · '+h.score+'/100';
@@ -3164,7 +3265,7 @@
     };
     ui('saveLab').onclick=()=>{
       const data={fps,duration:video.duration,partial:rows.length<Math.ceil(video.duration*fps),
-        frames:rows,candidates:hits,reviewed:ui('draft').value,pixelManual:ui('pixel').value,
+        frames:rows,candidates:hits,expressionRuns:runs,reviewDecisions:entries,acceptedGloss:acceptedSequence(entries),reviewed:ui('draft').value,pixelManual:ui('pixel').value,
         reference:ui('truth').value,wordErrorPercent:compare()};
       const a=document.createElement('a');
       a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));

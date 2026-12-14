@@ -1,6 +1,14 @@
-# ASL Live Caption Studio v8.0
+# ASL Live Caption Studio v8.1
 
 Experimental ASL candidate recognition for a live camera or a local video. Inspect the read-only raw gloss and review the English draft for errors. English output uses phrase rules. No trained ASL, fingerspelling or translation weights are bundled.
+
+## v8.1 • Review continuous signing
+
+Open Video lab, select a local clip and choose Analyze clip. The expression timeline replays sustained face cues and tracking gaps at half speed even when the system has no hand label. Each interval lasts at least two samples and at least 120 ms. The original per-frame observations remain available in the JSON export. Facial cues can overlap multiple signs and require interpretation by a signer.
+
+Review each candidate, correct its gloss and select Keep or Skip. Editing returns it to pending. For a missed sign, set the trim range, enter the gloss and choose Add at trim. The accepted sequence preserves repeats and sorts by start time. These edits leave the English draft, original candidate scores and training data unchanged.
+
+Export JSON before rescanning or switching files. The export includes expressionRuns, reviewDecisions and acceptedGloss. Review intervals include the start and exclude the end. Keep exported data private if it contains sensitive signing.
 
 ## v8.0 practice studio
 
